@@ -208,6 +208,7 @@ def _combine_sales(
                 "id": order.id,
                 "date": order.created_at.date(),
                 "total": order.total,
+                "delivery_fee": float(order.delivery_fee or 0),
                 "obs": order.obs,
                 "time": (
                     detail["time"]

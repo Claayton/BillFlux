@@ -125,6 +125,50 @@ describe('PdvView', () => {
     expect(wrapper.find('#cart-total').text()).toBe('R$ 15,00')
   })
 
+  it('F9 configura entrega com taxa e envia junto no fechamento', async () => {
+    apiMock.post.mockResolvedValue({ order: { order_id: 8 } })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.find('#pdv-search').setValue('arildo')
+    await wrapper.find('#pdv-search').trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    expect(wrapper.find('#cart-total').text()).toBe('R$ 5,00')
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F9' }))
+    await nextTick()
+    expect(wrapper.find('.pdv-delivery-modal').exists()).toBe(true)
+
+    await wrapper.find('#delivery_name').setValue('Maria')
+    await wrapper.find('#delivery_address').setValue('Rua A, 10')
+    await wrapper.find('#delivery_fee').setValue('500')
+    await wrapper.find('.pdv-delivery-modal .btn-primary').trigger('click')
+    await nextTick()
+
+    // taxa somada ao total
+    expect(wrapper.find('#cart-total').text()).toBe('R$ 10,00')
+    expect(wrapper.text()).toContain('Taxa de entrega')
+
+    await wrapper.find('#pdv-finish').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.pdv-payfield input')[0].setValue('1000')
+    await wrapper.find('.pdv-checkout-modal .btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(apiMock.post).toHaveBeenCalledWith(
+      '/pdv/complete',
+      expect.objectContaining({
+        payments: [{ method_id: 1, amount: '10.00' }],
+        delivery: {
+          name: 'Maria',
+          phone: null,
+          address: 'Rua A, 10',
+          fee: '5.00',
+        },
+      })
+    )
+  })
+
   it('finaliza a venda informando o valor na primeira forma', async () => {
     apiMock.post.mockResolvedValue({ order: { order_id: 7 } })
     const wrapper = mountView()

@@ -10,7 +10,7 @@ from decimal import Decimal
 from flask import request, session
 
 from billflux.api import bp, api_error, api_login_required, api_response, br_to_decimal
-from billflux.api.pdv import _build_receipt, _parse_payments_payload
+from billflux.api.pdv import _build_receipt, _parse_delivery, _parse_payments_payload
 from billflux.domain.models.tab import Tab
 from billflux.infra.repository.tab_repository import TabRepository, tab_label
 from billflux.services.audit import audit
@@ -182,6 +182,10 @@ def close_tab(tab_id):
     if discount < 0:
         return api_error("Desconto inválido.", 400)
 
+    delivery, delivery_error = _parse_delivery(data)
+    if delivery_error:
+        return api_error(delivery_error, 400)
+
     obs = (data.get("obs") or "").strip() or None
     customer_id = None
     raw_customer = data.get("customer_id")
@@ -208,6 +212,7 @@ def close_tab(tab_id):
             discount=discount,
             obs=obs,
             customer_id=customer_id,
+            delivery=delivery,
             closed_by=session.get("user"),
         )
     except ValueError as error:

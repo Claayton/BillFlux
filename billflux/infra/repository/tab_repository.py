@@ -345,6 +345,7 @@ class TabRepository:
         discount: Optional[Decimal] = None,
         obs: Optional[str] = None,
         customer_id: Optional[int] = None,
+        delivery: Optional[dict] = None,
         closed_by: Optional[str] = None,
     ) -> Optional[Tuple[Tab, Order]]:
         """Fecha a comanda criando o pedido definitivo SEM baixa de estoque
@@ -383,6 +384,7 @@ class TabRepository:
                     discount=discount,
                     payments=payments,
                     customer_id=customer_id,
+                    delivery=delivery,
                     decrement_stock=False,
                     allow_inactive=True,
                 )

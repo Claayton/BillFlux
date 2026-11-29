@@ -142,6 +142,37 @@ describe('SaleReceiptModal', () => {
     expect(coupon.text()).not.toContain('Clayton')
   })
 
+  it('mostra os dados de entrega e a taxa no cupom', async () => {
+    apiMock.get.mockImplementation((path) => {
+      if (path === '/settings') return Promise.resolve(settingsThermal)
+      return Promise.resolve({
+        order: {
+          ...orderPayload.order,
+          total: 25,
+          payments: [{ name: 'Dinheiro', amount: 25 }],
+          troco: 0,
+          delivery: {
+            name: 'Maria',
+            phone: '45 99999-8888',
+            address: 'Rua A, 10',
+            fee: 5,
+          },
+          delivery_fee: 5,
+        },
+      })
+    })
+    const wrapper = mountModal()
+    await flushPromises()
+
+    const coupon = wrapper.find('.receipt-thermal')
+    expect(coupon.text()).toContain('Entrega')
+    expect(coupon.text()).toContain('Maria')
+    expect(coupon.text()).toContain('45 99999-8888')
+    expect(coupon.text()).toContain('Rua A, 10')
+    expect(coupon.text()).toContain('Taxa de entrega')
+    expect(coupon.text()).toMatch(/R\$\s*25,00/)
+  })
+
   describe('modo pós-venda', () => {
     it('sem X, sem preview do cupom e com as três ações na horizontal', async () => {
       const wrapper = mountModal({ mode: 'post-sale' })

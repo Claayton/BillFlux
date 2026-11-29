@@ -88,6 +88,22 @@ def default_emission_time() -> datetime:
     return datetime.now(BRT)
 
 
+def _without_delivery_fee(payment_rows, fee: Decimal):
+    """Abate a taxa de entrega dos pagamentos (a nota cobre só os produtos)."""
+    remaining = fee
+    rows = []
+    for method_id, amount in reversed(list(payment_rows or [])):
+        value = Decimal(str(amount or 0))
+        if remaining > 0 and value > 0:
+            take = min(value, remaining)
+            value -= take
+            remaining -= take
+        if value > 0:
+            rows.append((method_id, value))
+    rows.reverse()
+    return rows
+
+
 def build_request(
     order,
     items,
@@ -184,8 +200,20 @@ def build_request(
     if discount > subtotal:
         discount = subtotal
 
+    # A taxa de entrega é reembolso do entregador: fica fora da NFC-e. O total
+    # da nota é o dos produtos/desconto, e os pagamentos são abatidos na mesma
+    # medida para a SEFAZ não recusar por divergência de valor.
+    delivery_fee = Decimal(str(getattr(order, "delivery_fee", 0) or 0))
+    if delivery_fee < 0:
+        delivery_fee = Decimal("0")
+    fiscal_total = Decimal(str(order.total or 0)) - delivery_fee
+    if fiscal_total < 0:
+        fiscal_total = Decimal("0")
+
     if not payment_rows:
-        payment_rows = [(order.payment_method_id, order.total)]
+        payment_rows = [(order.payment_method_id, fiscal_total)]
+    elif delivery_fee > 0:
+        payment_rows = _without_delivery_fee(payment_rows, delivery_fee)
 
     payments = []
     for method_id, amount in payment_rows:
@@ -218,7 +246,7 @@ def build_request(
         emitted_at=emitted_at or default_emission_time(),
         items=fiscal_items,
         payments=payments,
-        total=Decimal(str(order.total or 0)),
+        total=fiscal_total,
         discount=discount,
         customer=recipient,
         notes=(order.obs or "").strip(),
