@@ -660,6 +660,50 @@ kbd {
   font-weight: 600;
 }
 
+.pdv-delivery-btn {
+  white-space: nowrap;
+}
+
+.pdv-delivery-btn.is-active {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: var(--primary-soft);
+}
+
+.pdv-footer-delivery {
+  font-size: 13px;
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.pdv-summary-row.is-delivery strong,
+.pdv-summary-row.is-delivery-address strong {
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdv-delivery-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #6b7280;
+}
+
+.pdv-delivery-preview {
+  font-size: 13px;
+  color: #111827;
+}
+
+.pdv-checkout-delivery {
+  font-size: 12px;
+  font-weight: 500;
+  color: #6b7280;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 /* ---------- Modais do PDV (desconto e finalizar) ---------- */
 .pdv-modal-body {
   padding: 20px 24px;

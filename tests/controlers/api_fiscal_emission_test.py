@@ -614,3 +614,39 @@ def test_api_test_connection(logged_client, monkeypatch):
     body = response.get_json()
     assert body["ok"] is True
     assert body["code"] == "107"
+
+
+def test_delivery_fee_stays_out_of_fiscal_note():
+    """Taxa de entrega é reembolso do entregador: nota só com os produtos."""
+
+    methods = PaymentMethodRepository().get_active_methods()
+    cash = next(item for item in methods if item.name == "Dinheiro")
+    product = ProductRepository().insert_product(
+        name="Produto com entrega",
+        price=Decimal("10.00"),
+        stock_quantity=10,
+        ncm="22021000",
+    )
+    order = OrderRepository().create_order(
+        [(product.id, 2)],
+        cash.id,
+        delivery={
+            "name": "Maria",
+            "phone": "45999998888",
+            "address": "Rua A, 10",
+            "fee": Decimal("5.00"),
+        },
+    )
+
+    service = FiscalService(
+        provider=BrasilNFeProvider(token="token-de-teste"), config=_config()
+    )
+    request = service._build_request(order, service.config)
+    payload = service.provider.build_payload(request)
+
+    # Venda/caixa: 20 dos produtos + 5 da entrega.
+    assert order.total == Decimal("25.00")
+    # Nota: só os produtos; a taxa não é tributada.
+    assert request.total == Decimal("20.00")
+    assert payload["ValorTotal"] == 20.0
+    assert payload["Pagamentos"][0]["VlPago"] == 20.0

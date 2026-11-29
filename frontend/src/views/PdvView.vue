@@ -37,6 +37,15 @@ const discountType = ref('percent')
 const discountInput = ref('')
 const discount = ref(null)
 
+// Entrega: dados opcionais + taxa que entra no total da venda (fora da NFC-e).
+const deliveryOpen = ref(false)
+const deliveryForm = ref({ name: '', phone: '', address: '', fee: '' })
+const delivery = ref(null)
+const deliveryFee = computed(() => {
+  const fee = Number(delivery.value?.fee || 0)
+  return Number.isFinite(fee) && fee > 0 ? fee : 0
+})
+
 const searchInput = ref(null)
 const cart = ref(new Map())
 
@@ -57,7 +66,20 @@ const cartItems = computed(() => Array.from(cart.value.values()))
 const cartCount = computed(() => cartItems.value.reduce((sum, item) => sum + item.qty, 0))
 const cartTotal = computed(() => Math.round(cartItems.value.reduce((sum, item) => sum + item.price * item.qty, 0) * 100) / 100)
 const countLabel = computed(() => cartCount.value + (cartCount.value === 1 ? ' item' : ' itens'))
-const cartTotalAfter = computed(() => Math.round(Math.max(0, cartTotal.value - (discount.value || 0)) * 100) / 100)
+const cartTotalAfter = computed(() =>
+  Math.round(
+    Math.max(0, cartTotal.value - (discount.value || 0) + deliveryFee.value) * 100
+  ) / 100
+)
+
+// Prévia enquanto o operador digita a taxa no modal de entrega.
+const deliveryFormFee = computed(() => moneyToDecimal(deliveryForm.value.fee) || 0)
+const deliveryFormTotal = computed(
+  () =>
+    Math.round(
+      Math.max(0, cartTotal.value - (discount.value || 0) + deliveryFormFee.value) * 100
+    ) / 100
+)
 
 // Pagamentos preenchidos no fechamento (valor > 0).
 const paymentsEntered = computed(() =>
@@ -202,7 +224,10 @@ function changeQty(key, delta) {
 
 function removeItem(key) {
   cart.value.delete(key)
-  if (cart.value.size === 0) discount.value = null
+  if (cart.value.size === 0) {
+    discount.value = null
+    delivery.value = null
+  }
   scheduleTabSync()
 }
 
@@ -271,6 +296,7 @@ async function flushTabSync() {
 function enterTab(tab) {
   cart.value.clear()
   discount.value = null
+  delivery.value = null
   for (const item of tab.items || []) {
     const product = byId(item.product_id)
     const unit = product
@@ -427,6 +453,7 @@ async function confirmCancelTab() {
     if (activeTab.value && activeTab.value.id === tab.id) {
       cart.value.clear()
       discount.value = null
+      delivery.value = null
       activeTab.value = null
       sessionStorage.removeItem(TAB_STORAGE_KEY)
     }
@@ -717,6 +744,51 @@ function clearDiscount() {
   discountOpen.value = false
 }
 
+// ---------- Entrega (F9) ----------
+function openDelivery() {
+  if (cart.value.size === 0) return
+  deliveryForm.value = {
+    name: delivery.value?.name || '',
+    phone: delivery.value?.phone || '',
+    address: delivery.value?.address || '',
+    fee: delivery.value?.fee
+      ? maskMoney(String(Math.round(delivery.value.fee * 100)))
+      : '',
+  }
+  deliveryOpen.value = true
+}
+
+function onDeliveryFeeInput(event) {
+  deliveryForm.value.fee = maskMoney(event.target.value)
+}
+
+function applyDelivery() {
+  const fee = moneyToDecimal(deliveryForm.value.fee) || 0
+  if (fee < 0) {
+    ElMessage.warning('Taxa de entrega inválida.')
+    return
+  }
+  const data = {
+    name: (deliveryForm.value.name || '').trim(),
+    phone: (deliveryForm.value.phone || '').trim(),
+    address: (deliveryForm.value.address || '').trim(),
+    fee: Math.round(fee * 100) / 100,
+  }
+  if (!data.name && !data.phone && !data.address && data.fee <= 0) {
+    delivery.value = null
+  } else {
+    delivery.value = data
+  }
+  deliveryOpen.value = false
+  nextTick(() => searchInput.value?.focus())
+}
+
+function clearDelivery() {
+  delivery.value = null
+  deliveryForm.value = { name: '', phone: '', address: '', fee: '' }
+  deliveryOpen.value = false
+}
+
 // ---------- Finalizar venda (F2) ----------
 function finishSale() {
   if (!caixaOpen.value) {
@@ -828,6 +900,14 @@ async function confirmCheckout() {
   if (selectedCustomer.value) {
     payload.customer_id = selectedCustomer.value.id
   }
+  if (delivery.value) {
+    payload.delivery = {
+      name: delivery.value.name || null,
+      phone: delivery.value.phone || null,
+      address: delivery.value.address || null,
+      fee: Number(delivery.value.fee || 0).toFixed(2),
+    }
+  }
   if (cartTotalAfter.value <= 0) {
     // venda de valor zero: fecha na primeira forma sem valores
     payload.method_id = methods.value[0].id
@@ -867,6 +947,7 @@ async function confirmCheckout() {
     orderId = data.order.order_id
     cart.value.clear()
     discount.value = null
+    delivery.value = null
     checkoutOpen.value = false
     receiptOrder.value = { id: orderId, kind: 'pdv' }
     refreshTabs()
@@ -894,6 +975,23 @@ function onGlobalKeydown(event) {
   ) {
     return
   }
+  if (deliveryOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      deliveryOpen.value = false
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      applyDelivery()
+    }
+    return
+  }
+  if (discountOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      discountOpen.value = false
+    }
+    return
+  }
   if (event.key === 'F2') {
     event.preventDefault()
     if (checkoutOpen.value) {
@@ -908,9 +1006,9 @@ function onGlobalKeydown(event) {
     event.preventDefault()
     if (tabOpenModal.value) return
     openTabModal()
-  } else if (event.key === 'F9') {
+  } else if (event.key === 'F9' && !checkoutOpen.value) {
     event.preventDefault()
-    ElMessage.info('Entrega disponível em breve.')
+    openDelivery()
   } else if (event.key === 'Escape') {
     if (checkoutOpen.value) checkoutOpen.value = false
   }
@@ -1119,11 +1217,23 @@ onBeforeUnmount(() => {
             >
               <i class="fas fa-tags"></i> Desconto <kbd>F3</kbd>
             </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm pdv-delivery-btn"
+              :class="{ 'is-active': delivery }"
+              :disabled="cartCount === 0"
+              @click="openDelivery"
+            >
+              <i class="fas fa-motorcycle"></i> Entrega <kbd>F9</kbd>
+            </button>
             <div class="pdv-footer-totals">
               <span class="pdv-footer-count" id="footer-count">{{ countLabel }}</span>
               <span class="pdv-footer-subtotal">Subtotal {{ formatBRL(cartTotal) }}</span>
               <span v-if="discount" class="pdv-footer-discount">
                 Desconto &minus;{{ formatBRL(discount) }}
+              </span>
+              <span v-if="deliveryFee" class="pdv-footer-delivery">
+                Entrega +{{ formatBRL(deliveryFee) }}
               </span>
               <span class="pdv-footer-total" id="cart-total">{{ formatBRL(cartTotalAfter) }}</span>
             </div>
@@ -1172,6 +1282,18 @@ onBeforeUnmount(() => {
             <div v-if="selectedCustomer" class="pdv-summary-row is-customer">
               <span>Cliente</span>
               <strong>{{ selectedCustomer.name }}</strong>
+            </div>
+            <div v-if="delivery" class="pdv-summary-row is-delivery">
+              <span>Entrega</span>
+              <strong>{{ delivery.name || delivery.phone || 'Com entrega' }}</strong>
+            </div>
+            <div v-if="delivery?.address" class="pdv-summary-row is-delivery-address">
+              <span>Endereço</span>
+              <strong>{{ delivery.address }}</strong>
+            </div>
+            <div v-if="deliveryFee" class="pdv-summary-row">
+              <span>Taxa de entrega</span>
+              <strong>{{ formatBRL(deliveryFee) }}</strong>
             </div>
           </div>
           <div class="pdv-summary-total">
@@ -1255,6 +1377,57 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Entrega -->
+    <div class="modal" :class="{ 'is-open': deliveryOpen }">
+      <div class="modal-content modal-content-sm pdv-delivery-modal">
+        <div class="modal-header">
+          <h2>Entrega</h2>
+          <button type="button" class="modal-close" aria-label="Fechar" @click="deliveryOpen = false">&times;</button>
+        </div>
+        <div class="pdv-modal-body">
+          <p class="pdv-delivery-hint">
+            Campos opcionais. A taxa entra no total da venda e <strong>não</strong> na NFC-e.
+          </p>
+          <div class="form-field">
+            <label for="delivery_name">Nome</label>
+            <input id="delivery_name" v-model="deliveryForm.name" type="text" placeholder="Quem vai receber" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_phone">Telefone</label>
+            <input id="delivery_phone" v-model="deliveryForm.phone" type="text" placeholder="(00) 00000-0000" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_address">Endereço</label>
+            <input id="delivery_address" v-model="deliveryForm.address" type="text" placeholder="Rua, número, bairro..." autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_fee">Taxa de entrega (R$)</label>
+            <input
+              id="delivery_fee"
+              :value="deliveryForm.fee"
+              type="text"
+              inputmode="numeric"
+              placeholder="0,00"
+              autocomplete="off"
+              @input="onDeliveryFeeInput"
+            />
+          </div>
+          <div v-if="deliveryFormFee" class="pdv-delivery-preview">
+            Total com entrega: <strong>{{ formatBRL(deliveryFormTotal) }}</strong>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button v-if="delivery" type="button" class="btn btn-ghost" @click="clearDelivery">
+            <i class="fas fa-times"></i> Remover
+          </button>
+          <button type="button" class="btn btn-ghost modal-cancel" @click="deliveryOpen = false">Cancelar</button>
+          <button type="button" class="btn btn-primary" @click="applyDelivery">
+            <i class="fas fa-check"></i> Aplicar
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- Finalizar venda -->
     <div class="modal" :class="{ 'is-open': checkoutOpen }">
       <div class="modal-content pdv-checkout-modal">
@@ -1266,6 +1439,9 @@ onBeforeUnmount(() => {
           <div class="pdv-checkout-total">
             <span>Total</span>
             <strong>{{ formatBRL(cartTotalAfter) }}</strong>
+            <small v-if="deliveryFee" class="pdv-checkout-delivery">
+              Inclui {{ formatBRL(deliveryFee) }} de entrega
+            </small>
           </div>
 
           <div class="pdv-paylist" v-if="methods.length">

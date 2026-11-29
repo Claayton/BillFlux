@@ -410,3 +410,62 @@ def test_pdv_receipt(logged_client):
 
     missing = logged_client.get("/api/pdv/recibo/999999")
     assert missing.status_code == 404
+
+
+def test_pdv_complete_with_delivery_adds_fee_to_total(logged_client):
+    """A entrega é opcional; a taxa soma no total mas fica fora da NFC-e."""
+
+    _open_caixa(logged_client)
+    product = ProductRepository().insert_product(
+        name="PDV Entrega", price=Decimal("10.00"), stock_quantity=5
+    )
+    method = PaymentMethodRepository().get_active_methods()[0]
+    token = _csrf(logged_client)
+
+    response = logged_client.post(
+        "/api/pdv/complete",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+            "delivery": {
+                "name": "Maria",
+                "phone": "45 99999-8888",
+                "address": "Rua A, 10",
+                "fee": "5,00",
+            },
+        },
+        headers={"X-CSRFToken": token},
+    )
+
+    assert response.status_code == 201
+    order = response.get_json()["order"]
+    assert order["total"] == 15.0
+    assert order["delivery_fee"] == 5.0
+    assert order["delivery"]["name"] == "Maria"
+    assert order["delivery"]["phone"] == "45 99999-8888"
+    assert order["delivery"]["address"] == "Rua A, 10"
+    assert order["delivery"]["fee"] == 5.0
+
+
+def test_pdv_complete_without_delivery_stays_unchanged(logged_client):
+    _open_caixa(logged_client)
+    product = ProductRepository().insert_product(
+        name="PDV Sem Entrega", price=Decimal("4.00"), stock_quantity=5
+    )
+    method = PaymentMethodRepository().get_active_methods()[0]
+    token = _csrf(logged_client)
+
+    response = logged_client.post(
+        "/api/pdv/complete",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+        },
+        headers={"X-CSRFToken": token},
+    )
+
+    assert response.status_code == 201
+    order = response.get_json()["order"]
+    assert order["total"] == 4.0
+    assert order["delivery"] is None
+    assert order["delivery_fee"] == 0.0

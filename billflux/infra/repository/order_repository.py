@@ -30,6 +30,7 @@ class OrderRepository:
         discount: Optional[Decimal] = None,
         payments: Optional[List[tuple]] = None,
         customer_id: Optional[int] = None,
+        delivery: Optional[dict] = None,
     ) -> Order:
         """Cria um pedido de forma transacional: pedido + itens + baixa de estoque
         + log de movimentação. Levanta ValueError se um produto não existir ou
@@ -54,6 +55,7 @@ class OrderRepository:
                     discount=discount,
                     payments=payments,
                     customer_id=customer_id,
+                    delivery=delivery,
                     decrement_stock=True,
                 )
                 session.commit()
@@ -71,6 +73,7 @@ class OrderRepository:
         discount: Optional[Decimal] = None,
         payments: Optional[List[tuple]] = None,
         customer_id: Optional[int] = None,
+        delivery: Optional[dict] = None,
         *,
         decrement_stock: bool = True,
         allow_inactive: bool = False,
@@ -103,7 +106,14 @@ class OrderRepository:
             subtotal += unit_price * quantity
 
         discount = discount or Decimal("0")
-        total = subtotal - discount
+        delivery = delivery or {}
+        try:
+            delivery_fee = Decimal(str(delivery.get("fee") or 0))
+        except (TypeError, ValueError):
+            raise ValueError("Taxa de entrega inválida.")
+        if delivery_fee < 0:
+            raise ValueError("Taxa de entrega inválida.")
+        total = subtotal - discount + delivery_fee
         if total < 0:
             total = Decimal("0")
 
@@ -117,6 +127,10 @@ class OrderRepository:
             obs=obs,
             discount=discount or None,
             customer_id=customer_id,
+            delivery_name=delivery.get("name"),
+            delivery_phone=delivery.get("phone"),
+            delivery_address=delivery.get("address"),
+            delivery_fee=delivery_fee or None,
         )
         session.add(order)
         session.flush()
@@ -449,7 +463,8 @@ class OrderRepository:
 
                 if discount is None:
                     discount = order.discount or Decimal("0")
-                final_total = subtotal - discount
+                delivery_fee = Decimal(str(order.delivery_fee or 0))
+                final_total = subtotal - discount + delivery_fee
                 if final_total < 0:
                     final_total = Decimal("0")
                 payments = self._normalize_payments(
