@@ -152,6 +152,11 @@ e chama o mesmo serviço; **"Finalizar"** fecha sem criar `fiscal_document`.
 2. **Idempotência**: uma nota por `order_id` (unique no banco). O
    `IdentificadorInterno` é `VENDA-<order_id>`; antes de reenviar, o serviço
    consulta o provedor para não duplicar (timeout, resposta perdida etc.).
+   O envio é registrado **antes** da chamada (`pendente_autorizacao`, código
+   `enviando`): se o servidor cair no meio, a próxima tentativa consulta. Um
+   envio em curso não é repetido por outra tela nem pelo cron.
+   Editar ou cancelar a venda com nota em dúvida também consulta antes; sem
+   resposta do provedor, a operação é recusada.
 3. **Sem NCM**: bloqueia antes de chamar o provedor e mantém a nota pendente
    com a lista de produtos. CFOP/CSOSN/origem/unidade têm padrões. NCM fora da
    tabela vigente da Siscomex também bloqueia (ver abaixo).

@@ -710,3 +710,146 @@ def test_api_sale_edit_blocked_by_active_note(logged_client, status, expected):
     assert response.status_code == expected
     total = Decimal("20.00") if expected == 409 else Decimal("10.00")
     assert OrderRepository().get_order(order.id).total == total
+
+
+# ------------------------------------------------- Envio interrompido/simultâneo
+def _authorized_query():
+    return FiscalQueryResult(
+        found=True,
+        status=STATUS_AUTHORIZED,
+        access_key=ACCESS_KEY,
+        protocol="135260000000009",
+    )
+
+
+def _expire_sending(document_id):
+    """Simula a queda do servidor: o envio ficou aberto há mais de 2 min."""
+    from datetime import datetime, timedelta
+
+    from billflux.infra.config.database import get_session
+    from billflux.infra.entities.fiscal_document import FiscalDocument
+
+    with get_session() as session:
+        model = session.get(FiscalDocument, document_id)
+        model.updated_at = datetime.now() - timedelta(minutes=3)
+        session.add(model)
+        session.commit()
+
+
+class CrashProvider(FakeProvider):
+    """O processo morre depois de a nota sair (nada mais é gravado)."""
+
+    def emit(self, request):
+        self.emit_calls.append(request)
+        raise KeyboardInterrupt
+
+
+def _crashed_emission():
+    _, method, order = _make_order()
+    with pytest.raises(KeyboardInterrupt):
+        FiscalService(provider=CrashProvider(), config=_config()).emitir(order.id)
+    document = FiscalDocumentRepository().get_by_order(order.id)
+    assert document.status == STATUS_AWAITING
+    return method, order, document
+
+
+def test_crash_during_emission_queries_before_resending():
+    _, order, document = _crashed_emission()
+    provider = FakeProvider()
+    provider.query_result = _authorized_query()
+    service = FiscalService(provider=provider, config=_config())
+
+    # logo após a queda, o envio ainda pode estar em curso: não faz nada
+    assert service.emitir(order.id).status == STATUS_AWAITING
+    assert provider.query_calls == [] and provider.emit_calls == []
+
+    _expire_sending(document.id)
+    assert service.emitir(order.id).status == STATUS_AUTHORIZED
+    assert provider.emit_calls == []
+
+
+def test_second_emission_while_sending_does_not_duplicate():
+    _, _, order = _make_order()
+    second = FakeProvider()
+
+    class SlowProvider(FakeProvider):
+        def emit(self, request):
+            # outra tela tenta emitir enquanto esta espera a SEFAZ
+            other = FiscalService(provider=second, config=_config())
+            assert other.emitir(order.id).status == STATUS_AWAITING
+            other.reemitir_pendentes(force=True)
+            return super().emit(request)
+
+    document = FiscalService(provider=SlowProvider(), config=_config()).emitir(order.id)
+
+    assert document.status == STATUS_AUTHORIZED
+    assert second.emit_calls == [] and second.query_calls == []
+
+
+def test_claim_fails_when_document_changed():
+    _, _, order = _make_order()
+    repository = FiscalDocumentRepository()
+    stale = repository.create_pending(order.id, "fake", "homologacao")
+
+    assert repository.claim(stale, status=STATUS_AWAITING) is not None
+    assert repository.claim(stale, status=STATUS_AWAITING) is None
+
+
+@pytest.mark.parametrize(
+    "query, status",
+    [
+        (_authorized_query(), 409),
+        (FiscalTransportError("sem internet"), 409),
+        (FiscalQueryResult(found=False), 200),
+    ],
+)
+def test_api_sale_edit_confirms_uncertain_note(
+    logged_client, monkeypatch, query, status
+):
+    """Falha de rede na emissão: só edita se a nota não foi autorizada."""
+    provider = FakeProvider()
+    _prepare_api(monkeypatch, provider)
+    product, method, order = _make_order()
+    provider.emit_result = FiscalTransportError("timeout")
+    FiscalService().emitir(order.id)
+    provider.query_result = query
+
+    response = logged_client.put(
+        f"/api/sales/orders/{order.id}",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+        },
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "query, status, provider_cancels",
+    [
+        (_authorized_query(), 200, 1),
+        (FiscalTransportError("sem internet"), 400, 0),
+        (FiscalQueryResult(found=False), 200, 0),
+    ],
+)
+def test_api_sale_cancel_confirms_uncertain_note(
+    logged_client, monkeypatch, query, status, provider_cancels
+):
+    """Cancelar a venda não pode deixar uma nota autorizada para trás."""
+    _, order, document = _crashed_emission()
+    _expire_sending(document.id)
+    provider = FakeProvider()
+    _prepare_api(monkeypatch, provider)
+    provider.query_result = query
+
+    response = logged_client.post(
+        f"/api/sales/orders/{order.id}/cancel",
+        json={"reason": "Cliente desistiu da compra do item."},
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == status
+    assert OrderRepository().get_order(order.id).cancelled is (status == 200)
+    assert len(provider.cancel_calls) == provider_cancels

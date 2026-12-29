@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import Iterable, List, Optional
 
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -148,6 +149,30 @@ class FiscalDocumentRepository:
                 session.commit()
                 session.refresh(model)
                 return _to_domain(model)
+        finally:
+            session.close()
+
+    def claim(self, document: FiscalDocument, **fields) -> Optional[FiscalDocument]:
+        """Atualiza a nota só se ninguém mexeu nela desde a leitura.
+
+        Devolve None quando outro envio (outra tela ou o cron) chegou antes."""
+
+        session = get_session()
+        try:
+            with session:
+                result = session.execute(
+                    update(FiscalDocumentModel)
+                    .where(
+                        FiscalDocumentModel.id == document.id,
+                        FiscalDocumentModel.status == document.status,
+                        FiscalDocumentModel.updated_at == document.updated_at,
+                    )
+                    .values(updated_at=datetime.now(), **fields)
+                )
+                session.commit()
+                if result.rowcount != 1:
+                    return None
+                return _to_domain(session.get(FiscalDocumentModel, document.id))
         finally:
             session.close()
 

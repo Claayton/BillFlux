@@ -673,6 +673,16 @@ def order_edit(order_id):
     # A nota já vale (ou está sendo autorizada) na SEFAZ com estes itens e
     # valores: editar a venda a deixaria diferente do documento fiscal.
     document = FiscalDocumentRepository().get_by_order(order_id)
+    if document and document.status not in ACTIVE_STATUSES:
+        # "Pendente" após falha de rede pode já estar autorizada na SEFAZ.
+        from billflux.services.fiscal import FiscalError, FiscalService
+
+        try:
+            document = FiscalService().confirmar_situacao(document)
+        except FiscalError as error:
+            return api_error(str(error), 409)
+        # A consulta sai da fila de gravações: a venda pode ter mudado.
+        order = order_repo.get_order(order_id)
     if document and document.status in ACTIVE_STATUSES:
         return api_error(
             "Esta venda tem NFC-e autorizada ou em autorização e não pode ser "

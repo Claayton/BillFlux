@@ -27,9 +27,11 @@ from billflux.services.fiscal.base import (
     STATUS_DENIED,
     STATUS_REJECTED,
 )
+from billflux.services.write_queue import released
 
 BASE_URL = "https://api.brasilnfe.com.br/services"
-DEFAULT_TIMEOUT = 60
+# Consulta + envio (2 chamadas) precisam caber no proxy_read_timeout do nginx.
+DEFAULT_TIMEOUT = 45
 
 #: Códigos da SEFAZ que ainda não são resultado final.
 PROCESSING_CODES = {103, 105, 108, 109}
@@ -153,7 +155,9 @@ class BrasilNFeProvider(FiscalProvider):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         try:
-            status, text = self.transport(url, headers, body, self.timeout)
+            # A espera pela SEFAZ não pode segurar as outras vendas.
+            with released():
+                status, text = self.transport(url, headers, body, self.timeout)
         except FiscalTransportError:
             raise
         except Exception as error:  # transport injetado em testes
