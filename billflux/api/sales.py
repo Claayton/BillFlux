@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from flask import request
 
 from billflux.api import bp, api_error, api_login_required, api_response
+from billflux.api.pdv import _parse_payments_payload
 from billflux.infra.repository.fiscal_document_repository import (
     FiscalDocumentRepository,
 )
@@ -21,6 +22,7 @@ from billflux.infra.repository.customer_repository import CustomerRepository
 from billflux.infra.repository.cash_register_repository import CashRegisterRepository
 from billflux.services.audit import audit
 from billflux.services.credit import fiado_amount_for_order, get_fiado_method_ids
+from billflux.services.fiscal.base import ACTIVE_STATUSES
 from billflux.services.text_normalize import strip_accents
 
 
@@ -537,7 +539,16 @@ def _parse_order_items(data):
             quantity = int(item.get("quantity"))
         except (TypeError, ValueError):
             continue
-        if quantity > 0:
+        if quantity <= 0:
+            continue
+        if "id" in item:
+            # id da linha do pedido; null = produto adicionado agora
+            try:
+                item_id = int(item["id"]) if item["id"] is not None else None
+            except (TypeError, ValueError):
+                return None, "Item do pedido inválido."
+            cart.append((product_id, quantity, item_id))
+        else:
             cart.append((product_id, quantity))
 
     if not cart:
@@ -566,8 +577,15 @@ def order_detail(order_id):
                 "id": order.id,
                 "obs": order.obs,
                 "method_id": order.payment_method_id,
+                "discount": float(order.discount or 0),
+                "delivery_fee": float(order.delivery_fee or 0),
+                "payments": [
+                    {"method_id": method_id, "amount": float(amount)}
+                    for method_id, amount in repository.get_order_payments(order_id)
+                ],
                 "items": [
                     {
+                        "id": item.id,
                         "product_id": item.product_id,
                         "name": (
                             products[item.product_id].name
@@ -643,21 +661,25 @@ def order_edit(order_id):
     """Edita uma venda do PDV (itens, forma de pagamento e observações)."""
     data = request.get_json(silent=True) or {}
 
-    method_id = data.get("method_id")
-    try:
-        method_id = int(method_id) if method_id else None
-    except (TypeError, ValueError):
-        method_id = None
-    method = PaymentMethodRepository().get_method(method_id) if method_id else None
-    if not method or not method.active:
-        return api_error("Selecione a forma de pagamento.", 400)
+    payments, method_id, payments_error = _parse_payments_payload(data)
+    if payments_error:
+        return api_error(payments_error, 400)
+    selected_ids = [mid for mid, _ in payments] if payments else [method_id]
 
-    is_fiado = method.id in get_fiado_method_ids()
     order_repo = OrderRepository()
     order = order_repo.get_order(order_id)
     if not order:
         return api_error("Pedido não encontrado.", 404)
-    if is_fiado:
+    # A nota já vale (ou está sendo autorizada) na SEFAZ com estes itens e
+    # valores: editar a venda a deixaria diferente do documento fiscal.
+    document = FiscalDocumentRepository().get_by_order(order_id)
+    if document and document.status in ACTIVE_STATUSES:
+        return api_error(
+            "Esta venda tem NFC-e autorizada ou em autorização e não pode ser "
+            "editada. Para corrigir, cancele a venda e refaça.",
+            409,
+        )
+    if get_fiado_method_ids().intersection(selected_ids):
         if not order.customer_id:
             return api_error(
                 "Venda fiada: vincule um cliente à venda antes de usar 'Fiado'.",
@@ -674,12 +696,19 @@ def order_edit(order_id):
     obs = (data.get("obs") or "").strip() or None
 
     try:
-        order_repo.update_order(order_id, cart, method.id, obs=obs)
+        order_repo.update_order(order_id, cart, method_id, obs=obs, payments=payments)
     except ValueError as error_message:
         return api_error(str(error_message), 400)
 
-    # Reconcilia o débito fiado após a edição (forma pode ter mudado)
+    # Reconcilia o débito fiado após a edição (forma ou valor podem ter
+    # mudado). Se o valor fiado é o mesmo, o débito fica como está: recriá-lo
+    # apagaria o que o cliente já pagou.
     receivable_repo = ReceivableRepository()
+    fiado_total = fiado_amount_for_order(order_id)
+    current = receivable_repo.get_by_order(order_id)
+    if current and not current.cancelled and current.amount == fiado_total:
+        return api_response(_sales_payload())
+
     cancelled_receivable = receivable_repo.cancel_by_order(
         order_id, reason="venda editada"
     )
@@ -694,25 +723,23 @@ def order_edit(order_id):
                 "paid": round(float(cancelled_receivable.paid_amount or 0), 2),
             },
         )
-    if is_fiado:
-        fiado_total = float(fiado_amount_for_order(order_id))
-        if fiado_total > 0:
-            receivable_repo.create(
-                order_id=order_id,
-                customer_id=order.customer_id,
-                amount=fiado_total,
-                obs=f"Venda #{order_id} (editada)",
-            )
-            audit(
-                "credit.sale",
-                entity="order",
-                entity_id=order_id,
-                details={
-                    "customer_id": order.customer_id,
-                    "amount": round(fiado_total, 2),
-                    "source": "edit",
-                },
-            )
+    if fiado_total > 0:
+        receivable_repo.create(
+            order_id=order_id,
+            customer_id=order.customer_id,
+            amount=float(fiado_total),
+            obs=f"Venda #{order_id} (editada)",
+        )
+        audit(
+            "credit.sale",
+            entity="order",
+            entity_id=order_id,
+            details={
+                "customer_id": order.customer_id,
+                "amount": round(float(fiado_total), 2),
+                "source": "edit",
+            },
+        )
     return api_response(_sales_payload())
 
 

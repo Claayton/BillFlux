@@ -1,5 +1,7 @@
 """Tests for the bills JSON API (SPA)."""
 
+from datetime import date, timedelta
+
 
 def _csrf(client):
     response = client.get("/api/auth/csrf")
@@ -127,9 +129,10 @@ def test_bills_unmark_paid(logged_client):
     """PUT com status=false desmarca uma conta paga."""
 
     token = _csrf(logged_client)
+    due_date = (date.today() + timedelta(days=30)).isoformat()
     created = logged_client.post(
         "/api/bills",
-        json={"value": "40,00", "due_date": "2026-12-01", "reference": "Desmarcar"},
+        json={"value": "40,00", "due_date": due_date, "reference": "Desmarcar"},
         headers={"X-CSRFToken": token},
     ).get_json()
     bill_id = next(b["id"] for b in created["bills"] if b["reference"] == "Desmarcar")
@@ -139,7 +142,7 @@ def test_bills_unmark_paid(logged_client):
         f"/api/bills/{bill_id}",
         json={
             "value": "40,00",
-            "due_date": "2026-12-01",
+            "due_date": due_date,
             "reference": "Desmarcar",
             "status": False,
         },

@@ -25,6 +25,7 @@ from billflux.services.fiscal.base import (
     FiscalTransportError,
     FiscalValidationError,
     STATUS_AUTHORIZED,
+    STATUS_AWAITING,
     STATUS_CANCELLED,
     STATUS_PENDING,
     STATUS_REJECTED,
@@ -650,3 +651,62 @@ def test_delivery_fee_stays_out_of_fiscal_note():
     assert request.total == Decimal("20.00")
     assert payload["ValorTotal"] == 20.0
     assert payload["Pagamentos"][0]["VlPago"] == 20.0
+
+
+@pytest.mark.parametrize("fee, received", [("0", "50.00"), ("5.00", "50.00")])
+def test_change_is_informed_in_fiscal_note(fee, received):
+    """Pago − troco precisa fechar com o total da nota, com ou sem entrega."""
+
+    methods = PaymentMethodRepository().get_active_methods()
+    cash = next(item for item in methods if item.name == "Dinheiro")
+    product = ProductRepository().insert_product(
+        name="Produto com troco",
+        price=Decimal("30.00"),
+        stock_quantity=10,
+        ncm="22021000",
+    )
+    order = OrderRepository().create_order(
+        [(product.id, 1)],
+        cash.id,
+        payments=[(cash.id, Decimal(received))],
+        delivery={"fee": Decimal(fee)},
+    )
+    service = FiscalService(provider=FakeProvider(), config=_config())
+    request = service._build_request(order, _config())
+
+    assert request.total == Decimal("30.00")
+    payment = request.payments[0]
+    assert payment.change == Decimal(received) - Decimal("30.00") - Decimal(fee)
+    assert payment.amount - payment.change == request.total
+    payload = BrasilNFeProvider("token").build_payload(request)
+    assert payload["Pagamentos"][0]["VlTroco"] == float(payment.change)
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (STATUS_AUTHORIZED, 409),
+        (STATUS_AWAITING, 409),
+        (STATUS_PENDING, 200),
+        (STATUS_REJECTED, 200),
+    ],
+)
+def test_api_sale_edit_blocked_by_active_note(logged_client, status, expected):
+    """Só nota autorizada/em autorização trava a edição da venda."""
+    product, method, order = _make_order()
+    repository = FiscalDocumentRepository()
+    document = repository.create_pending(order.id, "fake", "homologacao")
+    repository.update(document.id, status=status)
+
+    response = logged_client.put(
+        f"/api/sales/orders/{order.id}",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+        },
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == expected
+    total = Decimal("20.00") if expected == 409 else Decimal("10.00")
+    assert OrderRepository().get_order(order.id).total == total

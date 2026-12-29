@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, Optional
 
+from billflux.services.change import is_cash_name, split_change
 from billflux.services.credit import is_fiado_name
 from billflux.services.fiscal.base import (
     FiscalCustomer,
@@ -89,17 +90,18 @@ def default_emission_time() -> datetime:
 
 
 def _without_delivery_fee(payment_rows, fee: Decimal):
-    """Abate a taxa de entrega dos pagamentos (a nota cobre só os produtos)."""
+    """Abate a taxa de entrega dos pagamentos (a nota cobre só os produtos).
+
+    Cada linha é (method_id, recebido, troco); só o líquido pode ser abatido,
+    para o troco nunca passar do valor recebido."""
     remaining = fee
     rows = []
-    for method_id, amount in reversed(list(payment_rows or [])):
-        value = Decimal(str(amount or 0))
-        if remaining > 0 and value > 0:
-            take = min(value, remaining)
-            value -= take
-            remaining -= take
-        if value > 0:
-            rows.append((method_id, value))
+    for method_id, amount, change in reversed(payment_rows):
+        take = max(Decimal("0"), min(amount - change, remaining))
+        amount -= take
+        remaining -= take
+        if amount > 0:
+            rows.append((method_id, amount, change))
     rows.reverse()
     return rows
 
@@ -211,18 +213,22 @@ def build_request(
         fiscal_total = Decimal("0")
 
     if not payment_rows:
-        payment_rows = [(order.payment_method_id, fiscal_total)]
-    elif delivery_fee > 0:
-        payment_rows = _without_delivery_fee(payment_rows, delivery_fee)
+        payment_rows = [(order.payment_method_id, fiscal_total, Decimal("0"))]
+    else:
+        cash_ids = {mid for mid, method in methods.items() if is_cash_name(method.name)}
+        payment_rows = split_change(payment_rows, order.total or 0, cash_ids)
+        if delivery_fee > 0:
+            payment_rows = _without_delivery_fee(payment_rows, delivery_fee)
 
     payments = []
-    for method_id, amount in payment_rows:
+    for method_id, amount, change in payment_rows:
         method = methods.get(method_id)
         name = method.name if method else ""
         payments.append(
             FiscalPayment(
                 code=payment_code(name),
                 amount=Decimal(str(amount or 0)),
+                change=change,
                 description=name if payment_code(name) == "99" else "",
                 at_sight=not is_fiado_name(name),
             )
