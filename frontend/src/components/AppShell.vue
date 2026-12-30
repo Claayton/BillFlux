@@ -48,7 +48,7 @@ const nav = [
     label: 'Financeiro',
     icon: 'fas fa-chart-pie',
     items: [
-      { name: 'bills', label: 'Contas', icon: 'fas fa-file-invoice', to: '/bills' },
+      { name: 'bills', label: 'Contas a pagar', icon: 'fas fa-file-invoice', to: '/bills' },
       { name: 'accounts', label: 'Plano de contas', icon: 'fas fa-list-ul', to: '/accounts' },
       {
         name: 'payments',

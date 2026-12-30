@@ -1,5 +1,7 @@
 """Tests for the bills JSON API (SPA)."""
 
+from datetime import date, timedelta
+
 
 def _csrf(client):
     response = client.get("/api/auth/csrf")
@@ -127,9 +129,10 @@ def test_bills_unmark_paid(logged_client):
     """PUT com status=false desmarca uma conta paga."""
 
     token = _csrf(logged_client)
+    due_date = (date.today() + timedelta(days=30)).isoformat()
     created = logged_client.post(
         "/api/bills",
-        json={"value": "40,00", "due_date": "2026-12-01", "reference": "Desmarcar"},
+        json={"value": "40,00", "due_date": due_date, "reference": "Desmarcar"},
         headers={"X-CSRFToken": token},
     ).get_json()
     bill_id = next(b["id"] for b in created["bills"] if b["reference"] == "Desmarcar")
@@ -139,7 +142,7 @@ def test_bills_unmark_paid(logged_client):
         f"/api/bills/{bill_id}",
         json={
             "value": "40,00",
-            "due_date": "2026-12-01",
+            "due_date": due_date,
             "reference": "Desmarcar",
             "status": False,
         },
@@ -150,6 +153,59 @@ def test_bills_unmark_paid(logged_client):
     bill = next(b for b in response.get_json()["bills"] if b["id"] == bill_id)
     assert bill["status"] == "pendente"
     assert bill["payday"] is None
+
+
+def test_bills_edit_keeps_payday(logged_client):
+    """Corrigir uma conta já paga não muda a data do pagamento."""
+
+    from datetime import datetime
+
+    from billflux.infra.repository.bill_repository import BillRepository
+
+    token = _csrf(logged_client)
+    created = BillRepository().insert_bill(
+        status=True,
+        due_date=datetime(2026, 1, 10),
+        value=40,
+        reference="Paga em janeiro",
+        payday=datetime(2026, 1, 9),
+        value_from_payment=40,
+    )
+    response = logged_client.put(
+        f"/api/bills/{created.id}",
+        json={
+            "value": "40,00",
+            "due_date": "2026-01-10",
+            "reference": "Paga em janeiro",
+            "obs": "comprovante na pasta",
+            "status": True,
+        },
+        headers={"X-CSRFToken": token},
+    )
+    bill = next(b for b in response.get_json()["bills"] if b["id"] == created.id)
+    assert bill["obs"] == "comprovante na pasta"
+    assert bill["payday"].startswith("2026-01-09")
+
+
+def test_bills_show_registered_supplier_name(logged_client):
+    """Fornecedor escolhido no cadastro aparece na lista."""
+
+    from billflux.infra.repository.supplier_repository import SupplierRepository
+
+    token = _csrf(logged_client)
+    supplier = SupplierRepository().insert_supplier(name="Distribuidora Teste")
+    created = logged_client.post(
+        "/api/bills",
+        json={
+            "value": "10,00",
+            "due_date": "2026-01-10",
+            "reference": "Com fornecedor",
+            "supplier_id": supplier.id,
+        },
+        headers={"X-CSRFToken": token},
+    ).get_json()
+    bill = next(b for b in created["bills"] if b["reference"] == "Com fornecedor")
+    assert bill["supplier_name"] == "Distribuidora Teste"
 
 
 def test_bills_delete(logged_client):

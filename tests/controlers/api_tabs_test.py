@@ -131,12 +131,12 @@ def test_create_tab_validation(logged_client):
         no_identification.get_json()["error"] == "Informe a identificação da comanda."
     )
 
-    no_items = logged_client.post(
+    bad_items = logged_client.post(
         "/api/tabs",
-        json={"identification": "Mesa 1", "items": []},
+        json={"identification": "Mesa 1", "items": "x"},
         headers={"X-CSRFToken": token},
     )
-    assert no_items.status_code == 400
+    assert bad_items.status_code == 400
 
     invalid_product = logged_client.post(
         "/api/tabs",
@@ -160,6 +160,37 @@ def test_create_tab_validation(logged_client):
     assert invalid_qty.status_code == 400
 
     assert _stock(product.id) == 5  # nada foi persistido
+
+
+def test_empty_tab_opens_receives_items_but_does_not_close_empty(logged_client):
+    """A mesa pode abrir antes do primeiro pedido."""
+
+    _open_caixa()
+    product = _product("Tab Vazia", "3.00", 5)
+    token = _csrf(logged_client)
+    created = logged_client.post(
+        "/api/tabs",
+        json={"identification": "Mesa 1", "items": []},
+        headers={"X-CSRFToken": token},
+    )
+    assert created.status_code == 201
+    tab = created.get_json()["tab"]
+    assert tab["items"] == [] and tab["total"] == 0
+
+    closed = logged_client.post(
+        f"/api/tabs/{tab['id']}/close",
+        json={"method_id": _method("Dinheiro").id},
+        headers={"X-CSRFToken": token},
+    )
+    assert closed.status_code == 400
+
+    updated = logged_client.put(
+        f"/api/tabs/{tab['id']}/items",
+        json={"items": [{"product_id": product.id, "quantity": 2}]},
+        headers={"X-CSRFToken": token},
+    )
+    assert updated.status_code == 200
+    assert _stock(product.id) == 3
 
 
 def test_create_tab_decrements_stock_and_registers(logged_client):

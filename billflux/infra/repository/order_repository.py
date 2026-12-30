@@ -30,6 +30,7 @@ class OrderRepository:
         discount: Optional[Decimal] = None,
         payments: Optional[List[tuple]] = None,
         customer_id: Optional[int] = None,
+        delivery: Optional[dict] = None,
     ) -> Order:
         """Cria um pedido de forma transacional: pedido + itens + baixa de estoque
         + log de movimentação. Levanta ValueError se um produto não existir ou
@@ -54,6 +55,7 @@ class OrderRepository:
                     discount=discount,
                     payments=payments,
                     customer_id=customer_id,
+                    delivery=delivery,
                     decrement_stock=True,
                 )
                 session.commit()
@@ -71,6 +73,7 @@ class OrderRepository:
         discount: Optional[Decimal] = None,
         payments: Optional[List[tuple]] = None,
         customer_id: Optional[int] = None,
+        delivery: Optional[dict] = None,
         *,
         decrement_stock: bool = True,
         allow_inactive: bool = False,
@@ -103,7 +106,14 @@ class OrderRepository:
             subtotal += unit_price * quantity
 
         discount = discount or Decimal("0")
-        total = subtotal - discount
+        delivery = delivery or {}
+        try:
+            delivery_fee = Decimal(str(delivery.get("fee") or 0))
+        except (TypeError, ValueError):
+            raise ValueError("Taxa de entrega inválida.")
+        if delivery_fee < 0:
+            raise ValueError("Taxa de entrega inválida.")
+        total = subtotal - discount + delivery_fee
         if total < 0:
             total = Decimal("0")
 
@@ -117,6 +127,10 @@ class OrderRepository:
             obs=obs,
             discount=discount or None,
             customer_id=customer_id,
+            delivery_name=delivery.get("name"),
+            delivery_phone=delivery.get("phone"),
+            delivery_address=delivery.get("address"),
+            delivery_fee=delivery_fee or None,
         )
         session.add(order)
         session.flush()
@@ -316,6 +330,33 @@ class OrderRepository:
         finally:
             session.close()
 
+    @staticmethod
+    def _match_order_item(old_items, kept_ids, entry):
+        """Linha existente do pedido que `entry` edita (None = linha nova)."""
+
+        product_id = entry[0]
+        rows = [row for row in old_items if row.product_id == product_id]
+        if len(entry) > 2:
+            if entry[2] is None:
+                return None
+            for row in rows:
+                if row.id == entry[2] and row.id not in kept_ids:
+                    return row
+            raise ValueError("Item da venda não encontrado. Reabra a edição.")
+        if len(rows) > 1:
+            raise ValueError(
+                "O produto aparece em mais de uma apresentação nesta venda. "
+                "Atualize a página e edite novamente."
+            )
+        return rows[0] if rows and rows[0].id not in kept_ids else None
+
+    @staticmethod
+    def _is_split(session, order_id) -> bool:
+        rows = session.exec(
+            select(OrderPaymentModel.id).where(OrderPaymentModel.order_id == order_id)
+        ).all()
+        return len(rows) > 1
+
     def update_order(
         self,
         order_id: int,
@@ -331,7 +372,14 @@ class OrderRepository:
         estoque do que entrou/aumentou, registrando as movimentações. Levanta
         ValueError se um produto não existir, estiver inativo ou sem estoque
         (nada é persistido). O desconto (em R$) é abatido do total; se não
-        informado, mantém o desconto atual."""
+        informado, mantém o desconto atual.
+
+        Cada item é (product_id, quantidade, id_da_linha), com id None para
+        linha nova. A forma curta (product_id, quantidade) casa pelo produto e
+        só vale quando ele tem uma única linha no pedido.
+
+        Sem `payments`, manter a mesma forma e o mesmo total preserva os
+        pagamentos gravados (divisão e valor recebido)."""
 
         session = get_session()
         try:
@@ -342,123 +390,102 @@ class OrderRepository:
                 if order.cancelled:
                     raise ValueError("Venda cancelada não pode ser editada.")
 
-                new_items = []
+                old_items = session.exec(
+                    select(OrderItemModel)
+                    .where(OrderItemModel.order_id == order_id)
+                    .order_by(OrderItemModel.id)
+                ).all()
+
+                # Resolve cada linha: mantém o snapshot de preço/fator de quem
+                # já estava no pedido e usa o preço base nas linhas novas.
+                products = {}
+                base_delta = {}
+                kept_ids = set()
                 subtotal = Decimal("0")
-                for product_id, quantity in items:
+                for entry in items:
+                    product_id, quantity = entry[0], entry[1]
                     if quantity <= 0:
                         raise ValueError("Quantidade inválida.")
                     product = session.get(ProductModel, product_id)
                     if not product or not product.active:
                         raise ValueError("Produto não encontrado.")
-                    new_items.append((product, quantity))
+                    products[product_id] = product
 
-                old_items = session.exec(
-                    select(OrderItemModel).where(OrderItemModel.order_id == order_id)
-                ).all()
-                old_by_product = {item.product_id: item for item in old_items}
-
-                # Resolve preço/fator: mantém o snapshot de quem já estava no
-                # pedido (apresentação vendida) e usa o preço base do produto
-                # para itens adicionados agora na edição.
-                resolved = []
-                for product, quantity in new_items:
-                    old_item = old_by_product.get(product.id)
-                    if old_item:
-                        unit_price = old_item.unit_price
-                        factor = old_item.factor or 1
-                        old_base = old_item.quantity * factor
+                    row = self._match_order_item(old_items, kept_ids, entry)
+                    if row:
+                        kept_ids.add(row.id)
+                        old_base = row.quantity * (row.factor or 1)
+                        row.quantity = quantity
                     else:
-                        unit_price = product.price
-                        factor = 1
                         old_base = 0
-                    resolved.append(
-                        (
-                            product,
-                            quantity,
-                            unit_price,
-                            factor,
-                            old_base,
-                            quantity * factor,
+                        row = OrderItemModel(
+                            order_id=order_id,
+                            product_id=product_id,
+                            quantity=quantity,
+                            unit_price=product.price,
+                            factor=1,
+                        )
+                    session.add(row)
+                    new_base = quantity * (row.factor or 1)
+                    base_delta[product_id] = (
+                        base_delta.get(product_id, 0) + new_base - old_base
+                    )
+                    subtotal += row.unit_price * quantity
+
+                # Linhas que saíram do pedido: devolve o estoque e remove.
+                for row in old_items:
+                    if row.id in kept_ids:
+                        continue
+                    product_id = row.product_id
+                    if product_id not in products:
+                        products[product_id] = session.get(ProductModel, product_id)
+                    base_delta[product_id] = base_delta.get(
+                        product_id, 0
+                    ) - row.quantity * (row.factor or 1)
+                    session.delete(row)
+
+                # O delta é por produto: linhas do mesmo produto (caixa e
+                # unidade) dividem o mesmo estoque.
+                for product_id, delta in base_delta.items():
+                    product = products[product_id]
+                    if not delta or not product:
+                        continue
+                    if delta > 0 and delta > product.stock_quantity:
+                        raise ValueError(f"Estoque insuficiente para {product.name}.")
+                    product.stock_quantity -= delta
+                    session.add(product)
+                    session.add(
+                        ProductMovementModel(
+                            product_id=product_id,
+                            movement_type="saida" if delta > 0 else "entrada",
+                            quantity=abs(delta),
+                            obs=f"Venda #{order_id} editada",
                         )
                     )
-                    subtotal += unit_price * quantity
-
-                # Estoque suficiente considerando o delta (o que já estava no
-                # pedido será devolvido antes da nova baixa).
-                for product, _q, _p, _f, old_base, new_base in resolved:
-                    needed = new_base - old_base
-                    if needed > product.stock_quantity:
-                        raise ValueError(f"Estoque insuficiente para {product.name}.")
-
-                new_product_ids = set()
-                for (
-                    product,
-                    quantity,
-                    unit_price,
-                    factor,
-                    old_base,
-                    new_base,
-                ) in resolved:
-                    delta = new_base - old_base
-                    if delta:
-                        product.stock_quantity -= delta
-                        session.add(product)
-                        session.add(
-                            ProductMovementModel(
-                                product_id=product.id,
-                                movement_type="saida" if delta > 0 else "entrada",
-                                quantity=abs(delta),
-                                obs=f"Venda #{order_id} editada",
-                            )
-                        )
-                    old_item = old_by_product.get(product.id)
-                    if old_item:
-                        old_item.quantity = quantity
-                        old_item.unit_price = unit_price
-                        old_item.factor = factor
-                        session.add(old_item)
-                    else:
-                        session.add(
-                            OrderItemModel(
-                                order_id=order_id,
-                                product_id=product.id,
-                                quantity=quantity,
-                                unit_price=unit_price,
-                                factor=factor,
-                            )
-                        )
-                    new_product_ids.add(product.id)
-
-                # Itens que saíram do pedido: devolve o estoque e remove.
-                for old_item in old_items:
-                    if old_item.product_id not in new_product_ids:
-                        product = session.get(ProductModel, old_item.product_id)
-                        if product:
-                            base_quantity = old_item.quantity * (old_item.factor or 1)
-                            product.stock_quantity += base_quantity
-                            session.add(product)
-                            session.add(
-                                ProductMovementModel(
-                                    product_id=old_item.product_id,
-                                    movement_type="entrada",
-                                    quantity=base_quantity,
-                                    obs=f"Venda #{order_id} editada",
-                                )
-                            )
-                        session.delete(old_item)
 
                 if discount is None:
                     discount = order.discount or Decimal("0")
-                final_total = subtotal - discount
+                delivery_fee = Decimal(str(order.delivery_fee or 0))
+                final_total = subtotal - discount + delivery_fee
                 if final_total < 0:
                     final_total = Decimal("0")
-                payments = self._normalize_payments(
-                    session, payments, payment_method_id, final_total
-                )
-                self._replace_payments(session, order_id, payments)
+                if payments is None and payment_method_id == order.payment_method_id:
+                    keep = final_total == order.total
+                    if not keep and self._is_split(session, order_id):
+                        raise ValueError(
+                            "Venda com pagamento dividido: informe o valor de "
+                            "cada forma de pagamento."
+                        )
+                else:
+                    keep = False
+                if not keep:
+                    payments = self._normalize_payments(
+                        session, payments, payment_method_id, final_total
+                    )
+                    self._replace_payments(session, order_id, payments)
+                    order.payment_method_id = payments[0][0]
                 order.total = final_total
                 order.discount = discount or None
-                order.payment_method_id = payments[0][0]
                 order.obs = obs
                 session.add(order)
                 session.commit()

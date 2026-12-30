@@ -42,7 +42,8 @@ const bills = [
     id: 1,
     status: 'paga',
     reference: 'Energia',
-    suplyer: 'CEMIG',
+    suplyer: null,
+    supplier_name: 'CEMIG',
     category: 'Despesas',
     due_date: '2026-08-01',
     payday: '2026-08-01',
@@ -56,7 +57,8 @@ const bills = [
     id: 2,
     status: 'vencida',
     reference: 'Água',
-    suplyer: 'COPASA',
+    suplyer: null,
+    supplier_name: 'COPASA',
     category: null,
     due_date: '2026-08-10',
     payday: null,
@@ -77,6 +79,20 @@ const payload = {
   bills,
 }
 
+const bill = (id, reference, due_date, value, extra = {}) => ({
+  id,
+  reference,
+  due_date,
+  value,
+  status: 'pendente',
+  payday: null,
+  date_from_add: '2026-07-01T10:00:00',
+  ...extra,
+})
+
+const text = (el) => el.text().replace(/\s+/g, ' ')
+const tabButton = (wrapper, i) => wrapper.findAll('.bills-tabs button')[i]
+
 describe('BillsView', () => {
   beforeEach(() => {
     apiMock.get.mockReset()
@@ -86,65 +102,108 @@ describe('BillsView', () => {
     apiMock.get.mockResolvedValue(payload)
   })
 
-  it('carrega e lista as contas', async () => {
+  it('abre em "A pagar", com as pagas em aba própria', async () => {
     const wrapper = mount(BillsView)
     await flushPromises()
 
     expect(apiMock.get).toHaveBeenCalledWith('/bills')
-    expect(wrapper.text()).toContain('Energia')
-    expect(wrapper.text()).toContain('Água')
-    expect(wrapper.text()).toContain('50,50')
-    expect(wrapper.text()).toContain('100,00')
+    expect(wrapper.find('h1').text()).toBe('Contas a pagar')
+    expect(wrapper.findAll('.bill-row')).toHaveLength(1)
+    expect(text(wrapper.find('.bill-row'))).toContain('Água')
+    expect(text(wrapper.find('.bill-row'))).toContain('COPASA')
+    expect(text(wrapper.find('.bill-row'))).toContain('Vencida há 11 dias')
+
+    await tabButton(wrapper, 1).trigger('click')
+    expect(wrapper.findAll('.bill-row')).toHaveLength(1)
+    expect(text(wrapper.find('.bill-row'))).toContain('Energia')
+    expect(wrapper.find('.bill-pay').exists()).toBe(false)
+    expect(text(wrapper.find('.bill-group-head'))).toContain('Agosto de 2026')
   })
 
-  it('toolbar padrão e menu ⋮ com ações condicionais', async () => {
+  it('agrupa por vencimento com o total de cada grupo', async () => {
+    apiMock.get.mockResolvedValue({
+      ...payload,
+      bills: [
+        bill(1, 'Longe', '2026-08-29', 5),
+        bill(2, 'Hoje', '2026-08-21', 10),
+        bill(3, 'Ontem', '2026-08-20', 20.1),
+        bill(4, 'Antiga', '2026-08-01', 30.2),
+        bill(5, 'Amanhã', '2026-08-22', 40),
+        bill(6, 'Sétimo dia', '2026-08-28', 50),
+        bill(7, 'Sem data', null, 60),
+      ],
+    })
     const wrapper = mount(BillsView)
     await flushPromises()
 
-    const toolbar = wrapper.find('.products-toolbar')
-    expect(toolbar.find('.search-box input').exists()).toBe(true)
-    expect(toolbar.findAll('.toolbar-select').length).toBe(2)
+    const groups = wrapper.findAll('.bill-group').map((g) => ({
+      label: g.find('h2').text(),
+      total: text(g.find('.bill-group-head strong')),
+      rows: g.findAll('.bill-title').map((r) => r.text()),
+    }))
+    expect(groups).toEqual([
+      { label: 'Vencidas', total: 'R$ 50,30', rows: ['Antiga', 'Ontem'] },
+      { label: 'Vence hoje', total: 'R$ 10,00', rows: ['Hoje'] },
+      { label: 'Próximos 7 dias', total: 'R$ 90,00', rows: ['Amanhã', 'Sétimo dia'] },
+      { label: 'Mais adiante', total: 'R$ 5,00', rows: ['Longe'] },
+      { label: 'Sem vencimento', total: 'R$ 60,00', rows: ['Sem data'] },
+    ])
+    expect(wrapper.text()).toContain('Venceu ontem')
+    expect(wrapper.text()).toContain('Vence amanhã')
+    // hoje + próximos 7 dias
+    expect(text(wrapper.findAll('.stat-card')[2])).toContain('R$ 100,00')
+  })
+
+  it('menu ⋮ só oferece marcar como paga nas contas em aberto', async () => {
+    const wrapper = mount(BillsView)
+    await flushPromises()
 
     await openMenu(wrapper, 0)
-    const paidItems = menuButtons().map((b) => b.textContent.trim())
-    expect(paidItems).toEqual(expect.arrayContaining(['Ver detalhes', 'Editar', 'Excluir']))
-    expect(paidItems.some((t) => t.includes('Marcar como paga'))).toBe(false)
+    expect(menuButtons().map((b) => b.textContent.trim())).toEqual([
+      'Ver detalhes',
+      'Editar',
+      'Marcar como paga',
+      'Excluir',
+    ])
+    await openMenu(wrapper, 0) // fecha
 
-    await openMenu(wrapper, 1)
-    const unpaidItems = menuButtons().map((b) => b.textContent.trim())
-    expect(unpaidItems).toEqual(
-      expect.arrayContaining(['Ver detalhes', 'Editar', 'Marcar como paga', 'Excluir'])
-    )
+    await tabButton(wrapper, 1).trigger('click')
+    await openMenu(wrapper, 0)
+    expect(menuButtons().map((b) => b.textContent.trim())).toEqual([
+      'Ver detalhes',
+      'Editar',
+      'Excluir',
+    ])
   })
 
-  it('filtra por status vencida', async () => {
+  it('busca avisa quando o resultado está na outra aba', async () => {
+    const wrapper = mount(BillsView)
+    await flushPromises()
+    await wrapper.find('.search-box input').setValue('cemig')
+
+    expect(wrapper.findAll('.bill-row')).toHaveLength(0)
+    expect(text(tabButton(wrapper, 1))).toBe('Pagas 1')
+    expect(wrapper.text()).toContain('A busca encontrou resultados em Pagas')
+  })
+
+  it('paga direto pela linha e a conta vai para Pagas', async () => {
+    const paid = { ...bills[1], status: 'paga', payday: '2026-08-21T10:00:00' }
+    apiMock.post.mockResolvedValue({ ...payload, bills: [bills[0], paid] })
     const wrapper = mount(BillsView)
     await flushPromises()
 
-    const filterSelects = wrapper.findAll('.toolbar-select')
-    await filterSelects[1].setValue('Vencidas')
+    await wrapper.find('.bill-pay').trigger('click')
     await flushPromises()
-
-    const rows = wrapper.findAll('.account-row')
-    expect(rows.length).toBe(1)
-    expect(rows[0].text()).toContain('Água')
-  })
-
-  it('abre o modal de pagamento ao clicar "Marcar como paga"', async () => {
-    const wrapper = mount(BillsView)
-    await flushPromises()
-
-    await openMenu(wrapper, 1)
-    menuButtons()
-      .find((b) => b.textContent.trim().startsWith('Marcar como paga'))
-      .click()
-    await flushPromises()
-    await flushPromises()
-
     const payModal = wrapper.find('#pay-modal')
-    expect(payModal.exists()).toBe(true)
     expect(payModal.classes()).toContain('is-open')
     expect(payModal.text()).toContain('50,50')
+
+    await wrapper.find('#pay-save-button').trigger('click')
+    await flushPromises()
+    expect(apiMock.post).toHaveBeenCalledWith('/bills/2/pay')
+    expect(payModal.classes()).not.toContain('is-open')
+    expect(wrapper.text()).toContain('Nada a pagar')
+    expect(text(tabButton(wrapper, 1))).toBe('Pagas 2')
   })
 
   it('cadastra conta enviando status no payload', async () => {
@@ -178,7 +237,7 @@ describe('BillsView', () => {
     const wrapper = mount(BillsView)
     await flushPromises()
 
-    await openMenu(wrapper, 1)
+    await openMenu(wrapper, 0)
     menuButtons()
       .find((b) => b.textContent.trim().startsWith('Editar'))
       .click()

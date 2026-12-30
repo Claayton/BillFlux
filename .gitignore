@@ -37,3 +37,6 @@ desktop/**/*.user
 
 # Ignore dynaconf secret files
 .secrets.*
+
+# Backups feitos pelo deploy
+/backups/

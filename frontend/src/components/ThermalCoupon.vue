@@ -53,6 +53,18 @@ function formatDateTime(iso) {
       <span v-if="showCustomer && order.customer_name">Cliente: {{ order.customer_name }}</span>
     </div>
 
+    <div
+      v-if="order.delivery && (order.delivery.name || order.delivery.phone || order.delivery.address)"
+      class="receipt-delivery"
+    >
+      <strong class="receipt-delivery-title">Entrega</strong>
+      <span v-if="order.delivery.name">
+        {{ order.delivery.name }}<template v-if="order.delivery.phone"> · {{ order.delivery.phone }}</template>
+      </span>
+      <span v-else-if="order.delivery.phone">{{ order.delivery.phone }}</span>
+      <span v-if="order.delivery.address">{{ order.delivery.address }}</span>
+    </div>
+
     <table class="receipt-table">
       <thead>
         <tr>
@@ -75,6 +87,11 @@ function formatDateTime(iso) {
     <div v-if="order.discount > 0" class="receipt-discount">
       <span>Desconto</span>
       <strong>&minus;{{ brl(order.discount) }}</strong>
+    </div>
+
+    <div v-if="order.delivery_fee > 0" class="receipt-payment receipt-delivery-fee">
+      <span>Taxa de entrega</span>
+      <strong>{{ brl(order.delivery_fee) }}</strong>
     </div>
 
     <div class="receipt-total">
@@ -142,6 +159,27 @@ function formatDateTime(iso) {
 .receipt-thermal .receipt-meta {
   margin-bottom: 6px;
   font-size: 10px;
+}
+
+.receipt-thermal .receipt-delivery {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0 0 6px;
+  padding: 4px 0;
+  border-top: 1px dashed #000;
+  border-bottom: 1px dashed #000;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.receipt-thermal .receipt-delivery-title {
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.receipt-thermal .receipt-delivery-fee strong {
+  font-weight: 700;
 }
 
 .receipt-thermal .receipt-table {

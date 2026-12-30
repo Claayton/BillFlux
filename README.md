@@ -152,6 +152,9 @@ docker compose -f docker-compose-prod.yml up -d --build
 Sobe `postgres` (16) + `api` + `web`, com o `web` exposto via Traefik
 (rede `proxy`, entrypoint `websecure`, certresolver `letsencrypt`).
 
+O deploy automático (com aprovação, backup e volta de versão) está em
+[docs/deploy.md](docs/deploy.md).
+
 A migração dos dados do SQLite para o PostgreSQL é feita com:
 
 ```bash

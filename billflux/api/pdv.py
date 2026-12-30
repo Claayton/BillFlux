@@ -106,6 +106,29 @@ def _serialize_method(method):
     return {"id": method.id, "name": method.name}
 
 
+def _parse_delivery(data):
+    """Extrai os dados opcionais de entrega do payload.
+
+    Devolve ({name, phone, address, fee}, erro). Sem nenhum campo preenchido,
+    devolve (None, None). A taxa é um reembolso do entregador e fica FORA da
+    NFC-e; ela entra apenas no total da venda/recibo.
+    """
+    raw = data.get("delivery")
+    if not isinstance(raw, dict):
+        return None, None
+    name = (raw.get("name") or "").strip() or None
+    phone = (raw.get("phone") or "").strip() or None
+    address = (raw.get("address") or "").strip() or None
+    fee = br_to_decimal(raw.get("fee"))
+    if fee is None:
+        fee = Decimal("0")
+    if fee < 0:
+        return None, "Taxa de entrega inválida."
+    if fee == 0 and not (name or phone or address):
+        return None, None
+    return {"name": name, "phone": phone, "address": address, "fee": fee}, None
+
+
 def _parse_payments_payload(data):
     """Extrai (payments, method_id, error) do payload de fechamento.
 
@@ -181,11 +204,28 @@ def _build_receipt(order_id):
 
     troco = max(Decimal("0"), received_total - order.total)
 
+    delivery_fee = Decimal(str(getattr(order, "delivery_fee", 0) or 0))
+    delivery = None
+    if (
+        getattr(order, "delivery_name", None)
+        or getattr(order, "delivery_phone", None)
+        or getattr(order, "delivery_address", None)
+        or delivery_fee > 0
+    ):
+        delivery = {
+            "name": getattr(order, "delivery_name", None),
+            "phone": getattr(order, "delivery_phone", None),
+            "address": getattr(order, "delivery_address", None),
+            "fee": float(delivery_fee),
+        }
+
     return {
         "order_id": order.id,
         "date": order.created_at.isoformat(),
         "total": float(order.total),
         "discount": float(order.discount or 0),
+        "delivery": delivery,
+        "delivery_fee": float(delivery_fee),
         "obs": order.obs,
         "payment_method": method.name if method else "—",
         "payments": payments_detail,
@@ -301,6 +341,10 @@ def complete():
     if discount < 0:
         return api_error("Desconto inválido.", 400)
 
+    delivery, delivery_error = _parse_delivery(data)
+    if delivery_error:
+        return api_error(delivery_error, 400)
+
     # Venda fiada exige cliente vinculado (gera débito no contas a receber)
     selected_method_ids = (
         [mid for mid, _ in payments] if payments is not None else [method_id]
@@ -319,6 +363,7 @@ def complete():
             discount=discount,
             payments=payments,
             customer_id=customer_id,
+            delivery=delivery,
         )
     except ValueError as error:
         return api_error(str(error), 400)

@@ -575,6 +575,22 @@ describe('SalesView', () => {
     expect(footer).toContain('Cancelar nota')
   })
 
+  it.each(['autorizada', 'pendente_autorizacao'])(
+    'não abre a edição de venda com nota %s',
+    async (status) => {
+      withFiscal(10, { id: 4, status })
+      const wrapper = mountView()
+      await flushPromises()
+      apiMock.get.mockClear()
+
+      await wrapper.findAll('.sale-row')[0].findAll('.sale-actions .icon-btn')[1].trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('.sale-edit-modal').exists()).toBe(false)
+      expect(apiMock.get).not.toHaveBeenCalledWith('/sales/orders/10')
+    }
+  )
+
   it('emite a nota de uma venda sem nota pelo modal fiscal', async () => {
     apiMock.post.mockResolvedValue({
       ok: true,

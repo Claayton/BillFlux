@@ -92,7 +92,7 @@ def _bill_status(bill, today):
     return "pendente"
 
 
-def _serialize_bill(bill, account_names, today):
+def _serialize_bill(bill, account_names, supplier_names, today):
     due = _as_date(bill.due_date) if bill.due_date else None
     return {
         "id": bill.id,
@@ -100,6 +100,8 @@ def _serialize_bill(bill, account_names, today):
         "reference": bill.reference,
         "suplyer": bill.suplyer,
         "supplier_id": bill.supplier_id,
+        # fornecedor cadastrado; o texto livre vale para contas antigas/CLI
+        "supplier_name": supplier_names.get(bill.supplier_id) or bill.suplyer,
         "bill_type": bill.bill_type,
         "category": account_names.get(bill.account_id) if bill.account_id else None,
         "account_id": bill.account_id,
@@ -124,6 +126,8 @@ def _bills_payload():
     today = date.today()
     stats = _build_stats(list_bills, today)
     account_names, account_groups = _account_context()
+    suppliers = SupplierRepository().get_suppliers()
+    supplier_names = {s.id: s.name for s in suppliers}
 
     return {
         "today": today.isoformat(),
@@ -140,11 +144,10 @@ def _bills_payload():
             }
             for group in account_groups
         ],
-        "bills": [_serialize_bill(b, account_names, today) for b in list_bills],
-        "suppliers": [
-            {"id": s.id, "name": s.name}
-            for s in SupplierRepository().get_suppliers(active_only=True)
+        "bills": [
+            _serialize_bill(b, account_names, supplier_names, today) for b in list_bills
         ],
+        "suppliers": [{"id": s.id, "name": s.name} for s in suppliers if s.active],
     }
 
 
@@ -234,12 +237,15 @@ def bills_create():
 def bills_edit(bill_id):
     """Atualiza uma conta existente."""
     repository = BillRepository()
-    if not repository.get_bill(bill_id):
+    current = repository.get_bill(bill_id)
+    if not current:
         return api_error("Conta não encontrada.", 404)
 
     fields, error = _parse_bill_fields(request.get_json(silent=True) or {})
     if error:
         return api_error(error, 400)
+    if current.status and current.payday and fields.get("status"):
+        fields.pop("payday")  # já estava paga: mantém a data do pagamento
     repository.update_bill(bill_id, **fields)
     return api_response(_bills_payload())
 

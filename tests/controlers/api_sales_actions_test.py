@@ -419,3 +419,202 @@ def test_sales_search_and_status_filter(logged_client):
     canceladas = logged_client.get("/api/sales?status=canceladas").get_json()
     assert all(not x["cancelled"] for x in ativas["sales"])
     assert all(x["cancelled"] for x in canceladas["sales"])
+
+
+def _edit(client, order, items, method_id, **extra):
+    return client.put(
+        f"/api/sales/orders/{order.id}",
+        json={"method_id": method_id, "items": items, **extra},
+        headers={"X-CSRFToken": _csrf(client)},
+    )
+
+
+def _order_with_box_and_unit(stock=100):
+    """Venda com caixa (12 un. a R$ 45) e 2 unidades (R$ 5) do mesmo produto."""
+    product = ProductRepository().insert_product(
+        name="Cerveja", price=Decimal("5.00"), stock_quantity=stock
+    )
+    method = PaymentMethodRepository().get_active_methods()[0]
+    order = OrderRepository().create_order(
+        [(product.id, 1, Decimal("45.00"), 12), (product.id, 2, Decimal("5.00"), 1)],
+        method.id,
+    )
+    return product, method, order
+
+
+def _detail(client, order):
+    return client.get(f"/api/sales/orders/{order.id}").get_json()["order"]
+
+
+def _as_items(detail):
+    return [
+        {"id": i["id"], "product_id": i["product_id"], "quantity": i["quantity"]}
+        for i in detail["items"]
+    ]
+
+
+def test_edit_order_same_product_in_two_presentations(logged_client):
+    """Salvar sem mudar nada não pode alterar total, itens nem estoque."""
+    product, method, order = _order_with_box_and_unit()
+    before = _detail(logged_client, order)
+
+    response = _edit(logged_client, order, _as_items(before), method.id)
+
+    assert response.status_code == 200
+    assert _detail(logged_client, order)["items"] == before["items"]
+    assert OrderRepository().get_order(order.id).total == Decimal("55.00")
+    assert ProductRepository().get_product(product.id).stock_quantity == 86
+
+
+def test_edit_order_removes_only_the_chosen_presentation(logged_client):
+    product, method, order = _order_with_box_and_unit()
+    box, _unit = _as_items(_detail(logged_client, order))
+
+    assert _edit(logged_client, order, [box], method.id).status_code == 200
+
+    assert OrderRepository().get_order(order.id).total == Decimal("45.00")
+    assert ProductRepository().get_product(product.id).stock_quantity == 88
+
+
+def test_edit_order_new_line_uses_base_price(logged_client):
+    """id null é linha nova: a unidade avulsa não vira mais uma caixa."""
+    product = ProductRepository().insert_product(
+        name="Suco", price=Decimal("5.00"), stock_quantity=100
+    )
+    method = PaymentMethodRepository().get_active_methods()[0]
+    order = OrderRepository().create_order(
+        [(product.id, 1, Decimal("45.00"), 12)], method.id
+    )
+    items = _as_items(_detail(logged_client, order))
+    items.append({"id": None, "product_id": product.id, "quantity": 1})
+
+    assert _edit(logged_client, order, items, method.id).status_code == 200
+
+    assert OrderRepository().get_order(order.id).total == Decimal("50.00")
+    assert ProductRepository().get_product(product.id).stock_quantity == 87
+
+
+def test_edit_order_ambiguous_or_foreign_item_changes_nothing(logged_client):
+    product, method, order = _order_with_box_and_unit()
+    ambiguous = [{"product_id": product.id, "quantity": 1}]
+    foreign = [{"id": 999999, "product_id": product.id, "quantity": 1}]
+
+    for items in (ambiguous, foreign):
+        assert _edit(logged_client, order, items, method.id).status_code == 400
+
+    assert OrderRepository().get_order(order.id).total == Decimal("55.00")
+    assert ProductRepository().get_product(product.id).stock_quantity == 86
+
+
+def test_edit_order_with_negative_stock_keeps_working(logged_client):
+    """O PDV vende sem estoque; editar sem aumentar itens deve ser possível."""
+    _product, method, order = _order_with_box_and_unit(stock=0)
+    items = _as_items(_detail(logged_client, order))
+
+    response = _edit(logged_client, order, items, method.id, obs="ok")
+
+    assert response.status_code == 200
+
+
+def _split_order():
+    product = ProductRepository().insert_product(
+        name="Dividido", price=Decimal("30.00"), stock_quantity=10
+    )
+    first, second = PaymentMethodRepository().get_active_methods()[:2]
+    payments = [(first.id, Decimal("10.00")), (second.id, Decimal("20.00"))]
+    order = OrderRepository().create_order(
+        [(product.id, 1)], first.id, payments=payments
+    )
+    return order, first, second, payments
+
+
+def test_edit_order_preserves_split_payments(logged_client):
+    order, first, _second, payments = _split_order()
+    items = _as_items(_detail(logged_client, order))
+
+    response = _edit(logged_client, order, items, first.id, obs="Só observação")
+
+    assert response.status_code == 200
+    assert OrderRepository().get_order_payments(order.id) == payments
+
+
+def test_edit_order_split_needs_new_amounts_when_total_changes(logged_client):
+    order, first, second, payments = _split_order()
+    items = _as_items(_detail(logged_client, order))
+    items[0]["quantity"] = 2
+
+    refused = _edit(logged_client, order, items, first.id)
+    assert refused.status_code == 400
+    assert "dividido" in refused.get_json()["error"]
+    assert OrderRepository().get_order_payments(order.id) == payments
+
+    accepted = _edit(
+        logged_client,
+        order,
+        items,
+        first.id,
+        payments=[
+            {"method_id": first.id, "amount": "40.00"},
+            {"method_id": second.id, "amount": "20.00"},
+        ],
+    )
+    assert accepted.status_code == 200
+    assert OrderRepository().get_order_payments(order.id) == [
+        (first.id, Decimal("40.00")),
+        (second.id, Decimal("20.00")),
+    ]
+
+
+def test_edit_order_keeps_partially_paid_credit(logged_client):
+    """Editar só a observação não pode apagar o que o cliente já pagou."""
+    from billflux.infra.entities.receivable import Receivable
+    from billflux.infra.config.database import get_session
+    from billflux.infra.repository.customer_repository import CustomerRepository
+    from billflux.infra.repository.receivable_repository import ReceivableRepository
+    from billflux.services.credit import ensure_fiado_method, register_order_credit
+
+    customer = CustomerRepository().insert_customer(name="Cliente Fiado")
+    product = ProductRepository().insert_product(
+        name="Fiado", price=Decimal("30.00"), stock_quantity=10
+    )
+    fiado = ensure_fiado_method()
+    order = OrderRepository().create_order(
+        [(product.id, 1)], fiado.id, customer_id=customer.id
+    )
+    receivable = register_order_credit(order.id, customer.id)
+    with get_session() as session:
+        row = session.get(Receivable, receivable.id)
+        row.paid_amount = Decimal("10.00")
+        session.add(row)
+        session.commit()
+
+    items = _as_items(_detail(logged_client, order))
+    assert _edit(logged_client, order, items, fiado.id, obs="x").status_code == 200
+
+    current = ReceivableRepository().get_by_order(order.id)
+    assert current.id == receivable.id
+    assert current.cancelled is False
+    assert current.paid_amount == Decimal("10.00")
+
+
+def test_caixa_expected_discounts_change(logged_client):
+    """R$ 50 recebidos numa venda de R$ 30: entraram R$ 30 no caixa."""
+    product = ProductRepository().insert_product(
+        name="Troco", price=Decimal("30.00"), stock_quantity=10
+    )
+    methods = {m.name: m.id for m in PaymentMethodRepository().get_active_methods()}
+    cash, pix = methods["Dinheiro"], methods["PIX"]
+    orders = OrderRepository()
+    orders.create_order([(product.id, 1)], cash, payments=[(cash, Decimal("50"))])
+    # dividido: o troco sai do dinheiro, não do PIX
+    orders.create_order(
+        [(product.id, 1)],
+        cash,
+        payments=[(cash, Decimal("20")), (pix, Decimal("15"))],
+    )
+
+    totals = CashRegisterRepository().compute_system_totals(
+        "2020-01-01 00:00:00", "2099-01-01 00:00:00"
+    )
+
+    assert totals == {str(cash): 45.0, str(pix): 15.0}

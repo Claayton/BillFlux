@@ -13,3 +13,4 @@ billflux_dev.db
 .env
 frontend/node_modules/
 billflux/static/app/
+backups/

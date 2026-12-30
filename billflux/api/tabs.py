@@ -10,7 +10,7 @@ from decimal import Decimal
 from flask import request, session
 
 from billflux.api import bp, api_error, api_login_required, api_response, br_to_decimal
-from billflux.api.pdv import _build_receipt, _parse_payments_payload
+from billflux.api.pdv import _build_receipt, _parse_delivery, _parse_payments_payload
 from billflux.domain.models.tab import Tab
 from billflux.infra.repository.tab_repository import TabRepository, tab_label
 from billflux.services.audit import audit
@@ -63,16 +63,14 @@ def _serialize(tab: Tab, items=None, counts=None):
 @bp.route("/tabs", methods=["POST"])
 @api_login_required
 def create_tab():
-    """Abre uma comanda com os itens do carrinho e baixa o estoque."""
+    """Abre uma comanda (vazia ou com os itens do carrinho, baixando estoque)."""
     data = request.get_json(silent=True) or {}
     identification = (data.get("identification") or "").strip()
-    items = data.get("items")
+    items = data.get("items") or []
     if not isinstance(items, list):
-        items = []
+        return api_error("Itens da comanda inválidos.", 400)
     if not identification:
         return api_error("Informe a identificação da comanda.", 400)
-    if not items:
-        return api_error("Adicione ao menos um item à comanda.", 400)
 
     repository = TabRepository()
     try:
@@ -182,6 +180,10 @@ def close_tab(tab_id):
     if discount < 0:
         return api_error("Desconto inválido.", 400)
 
+    delivery, delivery_error = _parse_delivery(data)
+    if delivery_error:
+        return api_error(delivery_error, 400)
+
     obs = (data.get("obs") or "").strip() or None
     customer_id = None
     raw_customer = data.get("customer_id")
@@ -208,6 +210,7 @@ def close_tab(tab_id):
             discount=discount,
             obs=obs,
             customer_id=customer_id,
+            delivery=delivery,
             closed_by=session.get("user"),
         )
     except ValueError as error:
