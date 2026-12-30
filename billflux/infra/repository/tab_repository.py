@@ -192,8 +192,8 @@ class TabRepository:
         items: List[dict],
         opened_by: Optional[str] = None,
     ) -> Tab:
-        """Cria a comanda com número sequencial, snapshots dos itens e baixa
-        de estoque (unidades base), tudo numa única transação.
+        """Cria a comanda com número sequencial, snapshots dos itens (pode
+        abrir vazia: mesa que ainda vai pedir) e baixa de estoque (unidades base), tudo numa única transação.
 
         Repete a transação se o número sequencial colidir (dois operadores
         abrindo comandas ao mesmo tempo)."""
@@ -218,9 +218,6 @@ class TabRepository:
         try:
             with session:
                 resolved = self._resolve_items(session, items)
-                if not resolved:
-                    raise ValueError("Adicione ao menos um item à comanda.")
-
                 last_number = session.exec(
                     select(TabModel.number).order_by(TabModel.number.desc())
                 ).first()

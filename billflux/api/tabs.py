@@ -63,16 +63,14 @@ def _serialize(tab: Tab, items=None, counts=None):
 @bp.route("/tabs", methods=["POST"])
 @api_login_required
 def create_tab():
-    """Abre uma comanda com os itens do carrinho e baixa o estoque."""
+    """Abre uma comanda (vazia ou com os itens do carrinho, baixando estoque)."""
     data = request.get_json(silent=True) or {}
     identification = (data.get("identification") or "").strip()
-    items = data.get("items")
+    items = data.get("items") or []
     if not isinstance(items, list):
-        items = []
+        return api_error("Itens da comanda inválidos.", 400)
     if not identification:
         return api_error("Informe a identificação da comanda.", 400)
-    if not items:
-        return api_error("Adicione ao menos um item à comanda.", 400)
 
     repository = TabRepository()
     try:

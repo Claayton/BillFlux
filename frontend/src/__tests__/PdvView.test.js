@@ -717,19 +717,137 @@ describe('PdvView — comandas abertas', () => {
     })
   })
 
-  it('F4 só abre a janela de comanda quando há itens no carrinho', async () => {
+  const contexts = (wrapper) => wrapper.findAll('.pdv-context')
+  const contextText = (wrapper, i) => contexts(wrapper)[i].text().replace(/\s+/g, ' ')
+
+  it('F4 abre uma comanda vazia quando o balcão não tem itens', async () => {
+    const empty = { tab: { ...tabDetail.tab, items: [], total: 0 } }
+    apiMock.post.mockResolvedValue(empty)
     const wrapper = mountView()
     await flushPromises()
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F4' }))
     await nextTick()
-    expect(wrapper.find('#tab_identification').exists()).toBe(false)
+    await wrapper.find('#tab_identification').setValue('Mesa 9')
+    await wrapper.find('#tab_identification').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
 
-    await addProduct(wrapper, 'arildo')
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F4' }))
-    await nextTick()
-    expect(wrapper.find('#tab_identification').exists()).toBe(true)
-    expect(wrapper.text()).toContain('Abrir comanda')
+    expect(apiMock.post).toHaveBeenCalledWith('/tabs', { identification: 'Mesa 9', items: [] })
+    expect(wrapper.text()).toContain('Comanda sem itens')
+    expect(wrapper.find('.tab-ticket').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('o carrinho do balcão espera enquanto a comanda é atendida', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await addProduct(wrapper, 'bolo')
+
+    await contexts(wrapper)[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('Mesa 2')
+    expect(wrapper.find('.pdv-list').text()).not.toContain('Bolo de fubá')
+    expect(contextText(wrapper, 0)).toContain('1 item · R$ 3,00')
+
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-list').text()).toContain('Bolo de fubá')
+    expect(wrapper.find('.pdv-list').text()).not.toContain('Doces arildo')
+    wrapper.unmount()
+  })
+
+  it('o balcão em espera sobrevive a recarregar a página', async () => {
+    const first = mountView()
+    await flushPromises()
+    await addProduct(first, 'bolo')
+    await contexts(first)[1].trigger('click')
+    await flushPromises()
+    first.unmount()
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('Mesa 2')
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-list').text()).toContain('Bolo de fubá')
+    wrapper.unmount()
+  })
+
+  it('a tela muda de aparência só enquanto está em comanda', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('.pdv-screen').classes()).not.toContain('is-tab')
+
+    await contexts(wrapper)[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-screen').classes()).toContain('is-tab')
+    expect(wrapper.find('.pdv-tabbar strong').text()).toBe('Mesa 2')
+
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-screen').classes()).not.toContain('is-tab')
+    wrapper.unmount()
+  })
+
+  it('cliente escolhido na comanda não vaza para o balcão', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await contexts(wrapper)[1].trigger('click')
+    await flushPromises()
+    await wrapper.find('.pdv-customer-search input').trigger('focus')
+    await wrapper.find('.pdv-customer-option').trigger('click')
+    expect(wrapper.find('.pdv-customer-badge').text()).toContain('João da Silva')
+
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-customer-badge').exists()).toBe(false)
+
+    await contexts(wrapper)[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-customer-badge').text()).toContain('João da Silva')
+    wrapper.unmount()
+  })
+
+  it('não troca de aba enquanto a comanda não salvar', async () => {
+    openWithActiveTab()
+    apiMock.put.mockRejectedValue(new Error('sem conexão'))
+    const wrapper = mountView()
+    await flushPromises()
+    await addProduct(wrapper, 'bolo')
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('Não salva')
+
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').exists()).toBe(true)
+    expect(wrapper.find('.pdv-list').text()).toContain('Bolo de fubá')
+
+    // a conexão voltou: a troca tenta salvar de novo e segue
+    apiMock.put.mockResolvedValue({ tab: tabDetail.tab })
+    await contexts(wrapper)[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('Esc limpa a busca primeiro e só depois volta ao balcão', async () => {
+    openWithActiveTab()
+    const wrapper = mount(PdvView, {
+      attachTo: document.body,
+      global: { stubs: { 'router-link': true } },
+    })
+    await flushPromises()
+    const search = wrapper.find('#pdv-search')
+    await search.setValue('bolo')
+    await search.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(search.element.value).toBe('')
+    expect(wrapper.find('.pdv-tabbar').exists()).toBe(true)
+
+    await search.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.find('.pdv-tabbar').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('abre a comanda, entra no contexto e espelha o carrinho', async () => {
@@ -741,7 +859,7 @@ describe('PdvView — comandas abertas', () => {
     await wrapper.find('.pdv-open-tab').trigger('click')
     await flushPromises()
     await wrapper.find('#tab_identification').setValue('Mesa 2')
-    await wrapper.find('.tab-open-print input').setValue(false)
+    await wrapper.find('.tab-open-ticket input').setValue(false)
     const confirmOpen = wrapper
       .findAll('.modal-footer .btn-primary')
       .find((b) => b.text().includes('Abrir comanda'))
@@ -753,11 +871,11 @@ describe('PdvView — comandas abertas', () => {
       items: [{ product_id: 1, quantity: 1, unit_id: 1 }],
     })
     // banner com a comanda ativa e carrinho igual ao servidor
-    expect(wrapper.find('.pdv-tabbar').text()).toContain('Comanda #0007')
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('comanda #0007')
     expect(wrapper.find('.pdv-tabbar').text()).toContain('Mesa 2')
     expect(sessionStorage.getItem('pdv.active_tab')).toBe('42')
     expect(wrapper.find('#cart-count').text()).toBe('1 item')
-    expect(wrapper.find('#pdv-finish').text()).toContain('Finalizar comanda')
+    expect(wrapper.find('#pdv-finish').text()).toContain('Receber R$ 5,00')
     // sem o modal de impressão (checkbox desmarcado)
     expect(wrapper.find('.tab-ticket').exists()).toBe(false)
   })
@@ -774,7 +892,7 @@ describe('PdvView — comandas abertas', () => {
     await flushPromises()
 
     expect(apiMock.get).toHaveBeenCalledWith('/tabs/42')
-    expect(wrapper.find('.pdv-tabbar').text()).toContain('Comanda #0007')
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('comanda #0007')
     expect(wrapper.text()).toContain('Doces arildo')
     expect(wrapper.find('#cart-count').text()).toBe('1 item')
     expect(sessionStorage.getItem('pdv.active_tab')).toBe('42')
@@ -785,7 +903,7 @@ describe('PdvView — comandas abertas', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.find('.pdv-tabbar').text()).toContain('Comanda #0007')
+    expect(wrapper.find('.pdv-tabbar').text()).toContain('comanda #0007')
     expect(wrapper.text()).toContain('Doces arildo')
     expect(ElMessage.info).toHaveBeenCalled()
   })
@@ -859,14 +977,14 @@ describe('PdvView — comandas abertas', () => {
     expect(wrapper.find('.tab-card').exists()).toBe(false)
   })
 
-  it('minimizar a comanda libera o PDV sem fechar a comanda', async () => {
+  it('voltar ao balcão libera o PDV sem fechar a comanda', async () => {
     openWithActiveTab()
     const wrapper = mountView()
     await flushPromises()
 
     const leave = wrapper
       .findAll('.pdv-tabbar-actions button')
-      .find((b) => b.text().includes('Minimizar'))
+      .find((b) => b.text().includes('Voltar ao balcão'))
     await leave.trigger('click')
     await flushPromises()
 
@@ -877,7 +995,7 @@ describe('PdvView — comandas abertas', () => {
     expect(wrapper.text()).toContain('Carrinho vazio')
   })
 
-  it('imprimir a comanda ativa minimiza depois de imprimir', async () => {
+  it('imprimir a comanda ativa volta ao balcão depois de imprimir', async () => {
     openWithActiveTab()
     apiMock.post.mockResolvedValue({ tab: { id: 42, number: 7, print_count: 1 } })
     const originalPrint = window.print
@@ -903,16 +1021,16 @@ describe('PdvView — comandas abertas', () => {
     window.print = originalPrint
   })
 
-  it('mostra o botão "Comandas abertas" com a contagem', async () => {
+  it('mostra o balcão e as comandas abertas em abas', async () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.find('.pdv-tabs-btn').text()).toContain('Comandas abertas')
+    expect(contexts(wrapper)).toHaveLength(2)
+    expect(contextText(wrapper, 0)).toMatch(/^Venda balcão ?Livre$/)
+    expect(contextText(wrapper, 1)).toMatch(/^Mesa 2 ?R\$ 5,00$/)
+    expect(contexts(wrapper)[0].attributes('aria-pressed')).toBe('true')
     expect(wrapper.find('.pdv-tabs-count').text()).toBe('1')
-    // sem comanda ativa o botão principal continua "Concluir venda"
     expect(wrapper.find('#pdv-finish').text()).toContain('Concluir venda')
-    // "Abrir comanda" fica visível porém desabilitado com o carrinho vazio
-    expect(wrapper.find('.pdv-open-tab').element.disabled).toBe(true)
     expect(wrapper.find('.pdv-tabbar').exists()).toBe(false)
   })
 })

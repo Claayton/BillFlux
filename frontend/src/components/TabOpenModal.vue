@@ -5,7 +5,7 @@ import { brl } from '@/utils/format'
 const props = defineProps({
   /** Subtotal atual do carrinho (virará o total da comanda). */
   total: { type: Number, required: true },
-  /** Quantidade de itens no carrinho (botão fica desabilitado sem itens). */
+  /** Itens no carrinho do balcão que podem ir para a comanda. */
   itemCount: { type: Number, default: 0 },
   /** True enquanto a requisição de abertura está em andamento. */
   loading: { type: Boolean, default: false },
@@ -13,15 +13,22 @@ const props = defineProps({
 const emit = defineEmits(['confirm', 'cancel'])
 
 const identification = ref('')
-const print = ref(true)
+const identificationInput = ref(null)
+const print = ref(props.itemCount > 0)
+/** Leva os itens do balcão para a comanda (senão ela abre vazia). */
+const moveItems = ref(props.itemCount > 0)
 
 const canConfirm = computed(
-  () => identification.value.trim().length > 0 && props.itemCount > 0 && !props.loading
+  () => identification.value.trim().length > 0 && !props.loading
 )
 
 function submit() {
   if (!canConfirm.value) return
-  emit('confirm', { identification: identification.value.trim(), print: print.value })
+  emit('confirm', {
+    identification: identification.value.trim(),
+    print: moveItems.value && print.value,
+    moveItems: moveItems.value,
+  })
 }
 
 function onKeydown(event) {
@@ -31,7 +38,11 @@ function onKeydown(event) {
   }
 }
 
-onMounted(() => document.addEventListener('keydown', onKeydown))
+onMounted(() => {
+  document.addEventListener('keydown', onKeydown)
+  // `autofocus` não tira o foco da busca do PDV
+  identificationInput.value?.focus()
+})
 onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 </script>
 
@@ -39,7 +50,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
   <div class="modal is-open">
     <div class="modal-content modal-content-sm">
       <div class="modal-header">
-        <h2>Abrir comanda</h2>
+        <h2>Nova comanda</h2>
         <button type="button" class="modal-close" aria-label="Fechar" @click="emit('cancel')">
           &times;
         </button>
@@ -59,15 +70,23 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
             autofocus
             @keydown.enter.prevent="submit"
           />
-          <small class="tab-field-hint">Obrigatória — ajuda a encontrar a comanda depois.</small>
+          <small class="tab-field-hint">É o nome que aparece na aba do PDV.</small>
         </div>
 
-        <div class="tab-open-total">
-          <span>Total atual da comanda</span>
-          <strong>{{ brl(total) }}</strong>
-        </div>
+        <template v-if="itemCount > 0">
+          <label class="tab-open-print tab-open-move">
+            <input v-model="moveItems" type="checkbox" />
+            <i class="fas fa-shopping-cart"></i>
+            {{ itemCount === 1 ? 'Levar o item do balcão' : `Levar os ${itemCount} itens do balcão` }}
+          </label>
+          <div v-if="moveItems" class="tab-open-total">
+            <span>Total da comanda</span>
+            <strong>{{ brl(total) }}</strong>
+          </div>
+        </template>
+        <p v-else class="tab-field-hint">A comanda abre vazia. Lance os itens em seguida.</p>
 
-        <label class="tab-open-print">
+        <label v-if="moveItems" class="tab-open-print tab-open-ticket">
           <input v-model="print" type="checkbox" />
           <i class="fas fa-print"></i>
           Imprimir comanda
@@ -81,7 +100,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
         <button type="button" class="btn btn-primary" :disabled="!canConfirm" @click="submit">
           <i class="fas fa-clipboard-list"></i>
           {{ loading ? 'Abrindo…' : 'Abrir comanda' }}
-          <kbd>F4</kbd>
+          <kbd>Enter</kbd>
         </button>
       </div>
     </div>
@@ -89,6 +108,16 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 </template>
 
 <style scoped>
+.modal-footer {
+  margin-top: 0;
+  padding: 16px 24px 20px;
+}
+@media (max-width: 720px) {
+  .modal-footer kbd {
+    display: none;
+  }
+}
+
 .tab-field-hint {
   display: block;
   margin-top: 4px;
