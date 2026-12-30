@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -54,3 +57,63 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  # ---------- Publicação na loja (docs/deploy.md) ----------
+  # Só na main, depois dos testes, e só quando DEPLOY_HOST estiver configurado.
+  imagens:
+    needs: [backend, frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Montar e enviar as imagens
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fonte="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          docker build --label "$fonte" -t "ghcr.io/claayton/billflux-api:$GITHUB_SHA" .
+          docker build --label "$fonte" -t "ghcr.io/claayton/billflux-web:$GITHUB_SHA" -f Dockerfile.web .
+          docker push -q "ghcr.io/claayton/billflux-api:$GITHUB_SHA"
+          docker push -q "ghcr.io/claayton/billflux-web:$GITHUB_SHA"
+
+  publicar:
+    needs: imagens
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: read
+    # O ambiente "producao" segura aqui até alguém aprovar.
+    environment:
+      name: producao
+      url: https://pdv.beeplay.site
+    concurrency:
+      group: producao
+      cancel-in-progress: false
+    steps:
+      - name: Publicar na loja
+        env:
+          HOST: ${{ vars.DEPLOY_HOST }}
+          USUARIO: ${{ vars.DEPLOY_USER }}
+          PORTA: ${{ vars.DEPLOY_PORT || '22' }}
+          SERVIDOR: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          CHAVE: ${{ secrets.DEPLOY_SSH_KEY }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$CHAVE" > ~/.ssh/deploy
+          chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$SERVIDOR" > ~/.ssh/known_hosts
+          printf '%s\n' "$TOKEN" | ssh -i ~/.ssh/deploy -p "$PORTA" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+            "$USUARIO@$HOST" "$GITHUB_SHA"
+
+      - name: Conferir o endereço público
+        run: |
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 5 --max-time 20 \
+            https://pdv.beeplay.site/api/auth/csrf | grep -q csrf_token

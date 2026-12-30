@@ -28,4 +28,4 @@ ENTRYPOINT ["docker-entrypoint.sh"]
 # UM processo com várias threads: a NFC-e lenta não trava os outros pedidos.
 # Não aumente --workers: a fila de gravações (services/write_queue.py) só vale
 # dentro de um processo.
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--worker-class", "gthread", "--workers", "1", "--threads", "8", "--timeout", "120", "run:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--worker-class", "gthread", "--workers", "1", "--threads", "8", "--timeout", "120", "--graceful-timeout", "110", "run:app"]
