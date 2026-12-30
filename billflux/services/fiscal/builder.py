@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, Optional
 
+from billflux.services.change import is_cash_name, split_change
 from billflux.services.credit import is_fiado_name
 from billflux.services.fiscal.base import (
     FiscalCustomer,
@@ -86,6 +87,23 @@ def valid_gtin(value: Optional[str]) -> Optional[str]:
 
 def default_emission_time() -> datetime:
     return datetime.now(BRT)
+
+
+def _without_delivery_fee(payment_rows, fee: Decimal):
+    """Abate a taxa de entrega dos pagamentos (a nota cobre só os produtos).
+
+    Cada linha é (method_id, recebido, troco); só o líquido pode ser abatido,
+    para o troco nunca passar do valor recebido."""
+    remaining = fee
+    rows = []
+    for method_id, amount, change in reversed(payment_rows):
+        take = max(Decimal("0"), min(amount - change, remaining))
+        amount -= take
+        remaining -= take
+        if amount > 0:
+            rows.append((method_id, amount, change))
+    rows.reverse()
+    return rows
 
 
 def build_request(
@@ -184,17 +202,33 @@ def build_request(
     if discount > subtotal:
         discount = subtotal
 
+    # A taxa de entrega é reembolso do entregador: fica fora da NFC-e. O total
+    # da nota é o dos produtos/desconto, e os pagamentos são abatidos na mesma
+    # medida para a SEFAZ não recusar por divergência de valor.
+    delivery_fee = Decimal(str(getattr(order, "delivery_fee", 0) or 0))
+    if delivery_fee < 0:
+        delivery_fee = Decimal("0")
+    fiscal_total = Decimal(str(order.total or 0)) - delivery_fee
+    if fiscal_total < 0:
+        fiscal_total = Decimal("0")
+
     if not payment_rows:
-        payment_rows = [(order.payment_method_id, order.total)]
+        payment_rows = [(order.payment_method_id, fiscal_total, Decimal("0"))]
+    else:
+        cash_ids = {mid for mid, method in methods.items() if is_cash_name(method.name)}
+        payment_rows = split_change(payment_rows, order.total or 0, cash_ids)
+        if delivery_fee > 0:
+            payment_rows = _without_delivery_fee(payment_rows, delivery_fee)
 
     payments = []
-    for method_id, amount in payment_rows:
+    for method_id, amount, change in payment_rows:
         method = methods.get(method_id)
         name = method.name if method else ""
         payments.append(
             FiscalPayment(
                 code=payment_code(name),
                 amount=Decimal(str(amount or 0)),
+                change=change,
                 description=name if payment_code(name) == "99" else "",
                 at_sight=not is_fiado_name(name),
             )
@@ -218,7 +252,7 @@ def build_request(
         emitted_at=emitted_at or default_emission_time(),
         items=fiscal_items,
         payments=payments,
-        total=Decimal(str(order.total or 0)),
+        total=fiscal_total,
         discount=discount,
         customer=recipient,
         notes=(order.obs or "").strip(),

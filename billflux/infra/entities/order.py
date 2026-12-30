@@ -27,3 +27,11 @@ class Order(SQLModel, table=True):
     customer_id: Optional[int] = Field(
         default=None, foreign_key="customer.id", nullable=True
     )
+    # Entrega (opcional): dados para a via do entregador. A taxa NÃO entra na
+    # NFC-e — fica como reembolso do motoboy e soma só no total da venda.
+    delivery_name: Optional[str] = Field(default=None, nullable=True)
+    delivery_phone: Optional[str] = Field(default=None, nullable=True)
+    delivery_address: Optional[str] = Field(default=None, nullable=True)
+    delivery_fee: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(10, 2), nullable=True)
+    )

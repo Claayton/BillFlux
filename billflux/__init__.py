@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from billflux.config import settings
 from billflux.api import bp as api_bp
 from billflux.api import api_error
+from billflux.services.write_queue import WriteQueueMiddleware
 from billflux.api import auth as api_auth
 from billflux.api import dashboard as api_dashboard
 from billflux.api import sales as api_sales
@@ -130,6 +131,7 @@ def create_app():
     # para evitar consumo de memória por payload gigante.
     app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
     csrf.init_app(app)
+    app.wsgi_app = WriteQueueMiddleware(app.wsgi_app)
     _seed_default_user()
     _seed_default_accounts()
     _seed_default_payment_methods()

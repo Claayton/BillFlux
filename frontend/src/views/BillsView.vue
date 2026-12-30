@@ -16,8 +16,8 @@ const showModal = ref(false)
 const editing = ref(null)
 
 const search = ref('')
-const filterStatus = ref('Todas')
-const sortBy = ref('due_asc')
+const tab = ref('open') // 'open' = a pagar | 'paid' = pagas
+const sortBy = ref('due')
 
 const detailsModal = ref(false)
 const detailsBill = ref(null)
@@ -147,50 +147,99 @@ const STATUS_LABELS = {
   pendente: 'Pendente',
 }
 
-const filteredBills = computed(() => {
-  if (!data.value) return []
-  const term = search.value.trim().toLowerCase()
-  const result = data.value.bills.filter((bill) => {
-    if (filterStatus.value !== 'Todas') {
-      const paid = bill.status === 'paga'
-      if (filterStatus.value === 'Pagas' && !paid) return false
-      if (filterStatus.value === 'NaoPagas' && paid) return false
-      if (filterStatus.value === 'Vencidas' && bill.status !== 'vencida') return false
-      if (filterStatus.value === 'Hoje' && bill.status !== 'hoje') return false
-      if (filterStatus.value === 'AVencer' && ['paga', 'vencida'].includes(bill.status)) return false
-    }
-    if (!term) return true
-    const haystack = normalizeForSearch([
-      bill.reference,
-      bill.suplyer,
-      bill.category,
-      bill.bill_type,
-      bill.obs,
-      bill.bar_code,
-    ]
-      .filter(Boolean)
-      .join(' '))
-    return haystack.includes(normalizeForSearch(term))
-  })
+const MONTH_NAMES = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+]
 
-  const sorted = [...result]
-  const dir = sortBy.value.endsWith('_desc') ? -1 : 1
-  const key = sortBy.value.replace(/_desc$|_asc$/, '')
-  sorted.sort((a, b) => {
-    if (key === 'due') {
-      const va = a.due_date || '9999-99-99'
-      const vb = b.due_date || '9999-99-99'
-      return va.localeCompare(vb) * dir
-    }
-    if (key === 'value') {
-      return ((a.value || 0) - (b.value || 0)) * dir
-    }
-    if (key === 'reference') {
-      return (a.reference || '').localeCompare(b.reference || '') * dir
-    }
-    return 0
+const isPaid = (bill) => bill.status === 'paga'
+const paidValue = (bill) => bill.value_from_payment || bill.value || 0
+
+/** Dias até o vencimento pelo "hoje" do servidor (negativo = vencida). */
+function daysUntil(bill) {
+  if (!bill.due_date) return null
+  return Math.round((Date.parse(bill.due_date) - Date.parse(data.value.today)) / 86400000)
+}
+
+function dueText(bill) {
+  const days = daysUntil(bill)
+  if (days === null) return ''
+  if (days === 0) return 'Vence hoje'
+  if (days === 1) return 'Vence amanhã'
+  if (days > 1) return `Em ${days} dias`
+  return days === -1 ? 'Venceu ontem' : `Vencida há ${-days} dias`
+}
+
+function sumBy(bills, getValue) {
+  return Math.round(bills.reduce((sum, bill) => sum + getValue(bill), 0) * 100) / 100
+}
+
+const matchingBills = computed(() => {
+  const term = normalizeForSearch(search.value.trim())
+  const bills = data.value?.bills || []
+  if (!term) return bills
+  return bills.filter((bill) =>
+    normalizeForSearch(
+      [bill.reference, bill.supplier_name, bill.category, bill.bill_type, bill.obs, bill.bar_code]
+        .filter(Boolean)
+        .join(' ')
+    ).includes(term)
+  )
+})
+const openBills = computed(() => matchingBills.value.filter((b) => !isPaid(b)))
+const paidBills = computed(() => matchingBills.value.filter(isPaid))
+
+const SORTERS = {
+  due: (a, b) => (a.due_date || '9999').localeCompare(b.due_date || '9999'),
+  value: (a, b) => (b.value || 0) - (a.value || 0),
+  reference: (a, b) => (a.reference || '').localeCompare(b.reference || ''),
+}
+
+const OPEN_GROUPS = [
+  { id: 'overdue', label: 'Vencidas', match: (d) => d !== null && d < 0 },
+  { id: 'today', label: 'Vence hoje', match: (d) => d === 0 },
+  { id: 'week', label: 'Próximos 7 dias', match: (d) => d !== null && d >= 1 && d <= 7 },
+  { id: 'later', label: 'Mais adiante', match: (d) => d !== null && d > 7 },
+  { id: 'nodate', label: 'Sem vencimento', match: (d) => d === null },
+]
+
+const openGroups = computed(() =>
+  OPEN_GROUPS.map(({ id, label, match }) => {
+    const bills = openBills.value
+      .filter((b) => match(daysUntil(b)))
+      .sort(SORTERS[sortBy.value])
+    return { id, label, bills, total: sumBy(bills, (b) => b.value || 0) }
+  }).filter((group) => group.bills.length)
+)
+
+/** Pagas agrupadas pelo mês do pagamento, da mais recente para a mais antiga. */
+const paidGroups = computed(() => {
+  const groups = new Map()
+  const sorted = [...paidBills.value].sort((a, b) => (b.payday || '').localeCompare(a.payday || ''))
+  for (const bill of sorted) {
+    const month = (bill.payday || '').slice(0, 7)
+    if (!groups.has(month)) groups.set(month, [])
+    groups.get(month).push(bill)
+  }
+  return [...groups].map(([month, bills]) => ({
+    id: month || 'nodate',
+    label: month
+      ? `${MONTH_NAMES[Number(month.slice(5)) - 1]} de ${month.slice(0, 4)}`
+      : 'Sem data de pagamento',
+    bills,
+    total: sumBy(bills, paidValue),
+  }))
+})
+
+const groups = computed(() => (tab.value === 'open' ? openGroups.value : paidGroups.value))
+
+// Resumo: não muda com a busca.
+const weekTotal = computed(() => {
+  const bills = (data.value?.bills || []).filter((b) => {
+    const days = isPaid(b) ? null : daysUntil(b)
+    return days !== null && days >= 0 && days <= 7
   })
-  return sorted
+  return sumBy(bills, (b) => b.value || 0)
 })
 
 function openNew() {
@@ -235,6 +284,8 @@ async function load() {
   loading.value = true
   try {
     data.value = await api.get('/bills')
+  } catch (error) {
+    ElMessage.error(error.message)
   } finally {
     loading.value = false
   }
@@ -272,10 +323,6 @@ async function submit() {
   } finally {
     saving.value = false
   }
-}
-
-async function payBill(bill) {
-  openPay(bill)
 }
 
 async function confirmDelete() {
@@ -436,7 +483,7 @@ function renderPix() {
     return
   }
   if (payPixKey.value && value && value > 0) {
-    const name = (ascii(payingBill.value?.suplyer) || 'RECEBEDOR').slice(0, 25)
+    const name = (ascii(payingBill.value?.supplier_name) || 'RECEBEDOR').slice(0, 25)
     const payload = buildPixPayload(payPixKey.value, value, name, 'BRASILIA')
     pixCopyCola.value = payload
     renderPixQr(payload)
@@ -485,13 +532,16 @@ async function copyText(text, label) {
 }
 
 async function confirmPay() {
-  if (!payingBill.value) return
+  if (!payingBill.value || saving.value) return
+  saving.value = true
   try {
     data.value = await api.post(`/bills/${payingBill.value.id}/pay`)
     payModal.value = false
     ElMessage.success('Conta marcada como paga!')
   } catch (error) {
     ElMessage.error(error.message)
+  } finally {
+    saving.value = false
   }
 }
 
@@ -514,8 +564,8 @@ onBeforeUnmount(() => {
     <div class="dashboard">
       <div class="page-header">
         <div>
-          <h1 class="page-title">Contas</h1>
-          <p class="page-subtitle">Acompanhe boletos, fornecedores e despesas fixas.</p>
+          <h1 class="page-title">Contas a pagar</h1>
+          <p class="page-subtitle">O que está vencido, o que vence agora e o que já foi pago.</p>
         </div>
         <button type="button" class="btn-brand" @click="openNew">
           <i class="fas fa-plus"></i> Nova conta
@@ -526,38 +576,44 @@ onBeforeUnmount(() => {
       <template v-else-if="data">
         <div class="stats-row">
           <div class="stat-card">
-            <div class="stat-top">
-              <span class="icon-tile"><i class="fas fa-wallet"></i></span>
-              <span class="stat-label">Total em aberto</span>
-            </div>
+            <span class="stat-label">Total a pagar</span>
             <span class="stat-value">{{ brl(data.stats.open) }}</span>
           </div>
           <div class="stat-card">
-            <div class="stat-top">
-              <span class="icon-tile"><i class="fas fa-triangle-exclamation"></i></span>
-              <span class="stat-label">Vencidas</span>
-            </div>
+            <span class="stat-label">Vencidas</span>
             <span class="stat-value" :class="{ 'stat-value-danger': data.stats.overdue > 0 }">
               {{ brl(data.stats.overdue) }}
             </span>
           </div>
           <div class="stat-card">
-            <div class="stat-top">
-              <span class="icon-tile"><i class="fas fa-check-circle"></i></span>
-              <span class="stat-label">Pagas este mês</span>
-            </div>
-            <span class="stat-value stat-value-success">{{ brl(data.stats.paid_month) }}</span>
+            <span class="stat-label">De hoje até 7 dias</span>
+            <span class="stat-value">{{ brl(weekTotal) }}</span>
           </div>
           <div class="stat-card">
-            <div class="stat-top">
-              <span class="icon-tile"><i class="fas fa-receipt"></i></span>
-              <span class="stat-label">Total de contas</span>
-            </div>
-            <span class="stat-value">{{ data.stats.total }}</span>
+            <span class="stat-label">Pagas este mês</span>
+            <span class="stat-value stat-value-success">{{ brl(data.stats.paid_month) }}</span>
           </div>
         </div>
 
         <div class="products-toolbar">
+          <div class="bills-tabs" role="group" aria-label="Mostrar contas">
+            <button
+              type="button"
+              :class="{ 'is-active': tab === 'open' }"
+              :aria-pressed="tab === 'open'"
+              @click="tab = 'open'"
+            >
+              A pagar <span class="bills-tab-count">{{ openBills.length }}</span>
+            </button>
+            <button
+              type="button"
+              :class="{ 'is-active': tab === 'paid' }"
+              :aria-pressed="tab === 'paid'"
+              @click="tab = 'paid'"
+            >
+              Pagas <span class="bills-tab-count">{{ paidBills.length }}</span>
+            </button>
+          </div>
           <div class="search-box products-search-box">
             <i class="fas fa-search"></i>
             <input
@@ -576,20 +632,15 @@ onBeforeUnmount(() => {
               <i class="fas fa-times"></i>
             </button>
           </div>
-          <select v-model="sortBy" class="toolbar-select toolbar-select-sort" aria-label="Ordenar por">
-            <option value="due_asc">Vencimento (mais próximo)</option>
-            <option value="due_desc">Vencimento (mais distante)</option>
-            <option value="value_desc">Maior valor</option>
-            <option value="value_asc">Menor valor</option>
-            <option value="reference_asc">Descrição (A-Z)</option>
-          </select>
-          <select v-model="filterStatus" class="toolbar-select toolbar-select-status" aria-label="Filtrar por status">
-            <option value="Todas">Todos os status</option>
-            <option value="NaoPagas">Não pagas</option>
-            <option value="Vencidas">Vencidas</option>
-            <option value="AVencer">À vencer</option>
-            <option value="Hoje">Vence hoje</option>
-            <option value="Pagas">Pagas</option>
+          <select
+            v-if="tab === 'open'"
+            v-model="sortBy"
+            class="toolbar-select toolbar-select-sort"
+            aria-label="Ordenar por"
+          >
+            <option value="due">Ordenar por vencimento</option>
+            <option value="value">Ordenar por maior valor</option>
+            <option value="reference">Ordenar por descrição</option>
           </select>
         </div>
         <div
@@ -598,73 +649,90 @@ onBeforeUnmount(() => {
           @click="closeMenu()"
         ></div>
 
-        <div class="table-card">
-          <div class="table-container">
-            <table class="data-table bills-table">
-              <thead>
-                <tr>
-                  <th class="col-status">Status</th>
-                  <th>Descrição</th>
-                  <th class="col-supplier">Fornecedor</th>
-                  <th class="col-venc">Vencimento</th>
-                  <th class="th-amount col-amount">Valor</th>
-                  <th class="th-actions"><span class="sr-only">Ações</span></th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="bill in filteredBills" :key="bill.id" class="account-row">
-                  <td class="col-status">
-                    <span class="status" :class="'status-' + bill.status">
-                      <span class="status-dot"></span>
-                      {{ STATUS_LABELS[bill.status] || 'Pendente' }}
-                    </span>
-                  </td>
-                  <td>
-                    <span class="cell-title" :title="bill.reference || ''">{{ bill.reference || 'Sem descrição' }}</span>
-                    <span v-if="bill.category || bill.bill_type" class="cell-sub cell-ellipsis">
-                      {{ bill.category || bill.bill_type }}
-                    </span>
-                  </td>
-                  <td class="col-supplier cell-ellipsis">{{ bill.suplyer || '—' }}</td>
-                  <td class="col-venc nowrap">
-                    <span v-if="bill.due_date" class="cell-date" :class="{ 'cell-date-overdue': bill.status === 'vencida' }">
-                      {{ brdateShort(bill.due_date) }}
-                    </span>
-                    <span v-else class="cell-date muted-text">—</span>
-                    <span v-if="bill.status === 'vencida' && bill.overdue_days" class="cell-sub cell-overdue">
-                      há {{ -bill.overdue_days }} dias
-                    </span>
-                    <span v-else-if="bill.status === 'paga' && bill.payday" class="cell-sub">
-                      Pago em {{ brdateShort(bill.payday) }}
-                    </span>
-                  </td>
-                  <td class="cell-amount nowrap">{{ brl(bill.value) }}</td>
-                  <td class="cell-actions">
-                    <div class="row-menu">
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        title="Ações"
-                        :aria-label="`Ações da conta ${bill.reference || bill.id}`"
-                        :aria-expanded="openMenuId === bill.id ? 'true' : 'false'"
-                        @click="toggleMenu(bill, $event)"
-                      >
-                        <i class="fas fa-ellipsis-v"></i>
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-                <tr v-if="!filteredBills.length" class="empty-row">
-                  <td colspan="6" class="empty-state">
-                    <i class="fas fa-receipt"></i>
-                    <h3>Nenhuma conta encontrada</h3>
-                    <p v-if="data.bills.length">Experimente alterar os filtros ou termos da busca.</p>
-                    <p v-else>Você ainda não possui contas cadastradas.</p>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+        <section
+          v-for="group in groups"
+          :key="group.id"
+          class="bill-group"
+          :class="'is-' + group.id"
+        >
+          <header class="bill-group-head">
+            <h2>{{ group.label }}</h2>
+            <span class="bill-group-count">
+              {{ group.bills.length }} {{ group.bills.length === 1 ? 'conta' : 'contas' }}
+            </span>
+            <strong>{{ brl(group.total) }}</strong>
+          </header>
+          <ul class="bill-list">
+            <li v-for="bill in group.bills" :key="bill.id" class="bill-row">
+              <div class="bill-main">
+                <span class="bill-title">{{ bill.reference || 'Sem descrição' }}</span>
+                <span
+                  v-if="bill.supplier_name || bill.category || bill.bill_type"
+                  class="bill-sub"
+                >
+                  {{ [bill.supplier_name, bill.category || bill.bill_type].filter(Boolean).join(' · ') }}
+                </span>
+              </div>
+              <div class="bill-when">
+                <template v-if="tab === 'paid'">
+                  <span>{{ bill.payday ? 'Paga em ' + brdateShort(bill.payday) : 'Paga' }}</span>
+                  <span v-if="bill.due_date" class="bill-sub">Venceu em {{ brdateShort(bill.due_date) }}</span>
+                </template>
+                <template v-else-if="bill.due_date">
+                  <span class="bill-due">{{ dueText(bill) }}</span>
+                  <span class="bill-sub">{{ brdateShort(bill.due_date) }}</span>
+                </template>
+              </div>
+              <span class="bill-value">{{ brl(tab === 'paid' ? paidValue(bill) : bill.value) }}</span>
+              <button
+                v-if="tab === 'open'"
+                type="button"
+                class="btn btn-sm bill-pay"
+                :class="['overdue', 'today'].includes(group.id) ? 'btn-primary' : 'btn-outline'"
+                :aria-label="`Pagar ${bill.reference || 'conta sem descrição'}`"
+                @click="openPay(bill)"
+              >
+                Pagar
+              </button>
+              <div class="row-menu">
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Ações"
+                  :aria-label="`Ações da conta ${bill.reference || bill.id}`"
+                  :aria-expanded="openMenuId === bill.id ? 'true' : 'false'"
+                  @click="toggleMenu(bill, $event)"
+                >
+                  <i class="fas fa-ellipsis-v"></i>
+                </button>
+              </div>
+            </li>
+          </ul>
+        </section>
+
+        <div v-if="!groups.length" class="table-card empty-state">
+          <template v-if="search.trim()">
+            <i class="fas fa-search"></i>
+            <h3>Nenhuma conta encontrada</h3>
+            <p v-if="tab === 'open' && paidBills.length">A busca encontrou resultados em Pagas.</p>
+            <p v-else-if="tab === 'paid' && openBills.length">A busca encontrou resultados em A pagar.</p>
+            <p v-else>Tente outro fornecedor ou descrição.</p>
+          </template>
+          <template v-else-if="tab === 'paid'">
+            <i class="fas fa-receipt"></i>
+            <h3>Nenhuma conta paga ainda</h3>
+            <p>As contas que você marcar como pagas aparecem aqui.</p>
+          </template>
+          <template v-else-if="data.bills.length">
+            <i class="fas fa-check-circle"></i>
+            <h3>Nada a pagar</h3>
+            <p>Todas as contas cadastradas estão pagas.</p>
+          </template>
+          <template v-else>
+            <i class="fas fa-receipt"></i>
+            <h3>Nenhuma conta cadastrada</h3>
+            <p>Use “Nova conta” para lançar a primeira.</p>
+          </template>
         </div>
       </template>
     </div>
@@ -686,7 +754,7 @@ onBeforeUnmount(() => {
           v-if="menuBill.status !== 'paga'"
           type="button"
           role="menuitem"
-          @click="payBill(menuBill); closeMenu()"
+          @click="openPay(menuBill); closeMenu()"
         >
           <i class="fas fa-check-circle"></i> Marcar como paga
         </button>
@@ -806,7 +874,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-details-item">
             <span class="label">Fornecedor:</span>
-            <span>{{ detailsBill?.suplyer || '—' }}</span>
+            <span>{{ detailsBill?.supplier_name || '—' }}</span>
           </div>
           <div class="modal-details-item">
             <span class="label">Categoria:</span>
@@ -839,15 +907,14 @@ onBeforeUnmount(() => {
     <div class="modal" id="pay-modal" :class="{ 'is-open': payModal }">
       <div class="modal-content pay-modal-content">
         <div class="modal-header">
-          <h2>Realizar Pagamento</h2>
+          <h2>Pagar conta</h2>
           <button type="button" class="modal-close" aria-label="Fechar" @click="payModal = false">&times;</button>
         </div>
-        <div class="pay-tabs">
+        <div v-if="hasBarcode && hasPix" class="pay-tabs">
           <button
             type="button"
             class="pay-tab"
             :class="{ 'is-active': activePayTab === 'barcode' }"
-            v-show="hasBarcode"
             @click="switchPayTab('barcode')"
           >
             Código de barras
@@ -856,7 +923,6 @@ onBeforeUnmount(() => {
             type="button"
             class="pay-tab"
             :class="{ 'is-active': activePayTab === 'pix' }"
-            v-show="hasPix"
             @click="switchPayTab('pix')"
           >
             PIX
@@ -868,7 +934,7 @@ onBeforeUnmount(() => {
           <span class="pay-hero-value">{{ brl(payingBill?.value) }}</span>
         </div>
 
-        <div class="pay-pane" v-show="activePayTab === 'barcode'">
+        <div class="pay-pane" v-show="activePayTab === 'barcode' && hasBarcode">
           <div class="pay-barcode">
             <svg ref="barcodeSvg" id="pay-codigo-barras"></svg>
             <p v-if="!hasBarcode || barcodeEmpty" class="pay-barcode-empty">
@@ -905,6 +971,10 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <p class="pay-note">
+          Pague pelo seu banco e depois marque aqui. O sistema só registra o pagamento.
+        </p>
+
         <div class="pay-info">
           <div class="pay-info-item">
             <span class="label">Vencimento:</span>
@@ -916,7 +986,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="pay-info-item">
             <span class="label">Fornecedor:</span>
-            <span>{{ payingBill?.suplyer || '—' }}</span>
+            <span>{{ payingBill?.supplier_name || '—' }}</span>
           </div>
           <div class="pay-info-item">
             <span class="label">Categoria:</span>
@@ -929,8 +999,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost modal-cancel" @click="payModal = false">Cancelar</button>
-          <button id="pay-save-button" type="button" class="btn btn-primary" @click="confirmPay">
-            Confirmar pagamento
+          <button
+            id="pay-save-button"
+            type="button"
+            class="btn btn-primary"
+            :disabled="saving"
+            @click="confirmPay"
+          >
+            <i class="fas fa-check"></i> Marcar como paga
           </button>
         </div>
       </div>
@@ -939,7 +1015,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       v-if="deleteTarget"
       title="Excluir conta"
-      :message="`Excluir a conta \u201C${deleteTarget.reference || deleteTarget.suplyer || 'Sem descrição'}\u201D?`"
+      :message="`Excluir a conta \u201C${deleteTarget.reference || deleteTarget.supplier_name || 'Sem descrição'}\u201D?`"
       confirm-label="Excluir"
       danger
       @confirm="confirmDelete"
@@ -957,50 +1033,150 @@ onBeforeUnmount(() => {
   width: 220px;
 }
 
-.products-toolbar .toolbar-select-status {
-  width: 180px;
+/* Abas A pagar / Pagas */
+.bills-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
 }
-
-/* Tabela com layout fixo: Descrição flexível, demais compactas */
-.bills-table {
-  table-layout: fixed;
-}
-.bills-table .col-status {
-  width: 130px;
-}
-.bills-table .col-supplier {
-  width: 150px;
-}
-.bills-table .col-venc {
-  width: 130px;
-}
-.bills-table .col-amount {
-  width: 120px;
-}
-.bills-table tbody td {
-  min-width: 0;
-  padding: 10px 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.bills-table .cell-title,
-.bills-table .cell-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.bills-tabs button {
+  min-height: 34px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
   white-space: nowrap;
+  cursor: pointer;
 }
-.bills-table .cell-actions {
-  padding-left: 8px;
-  padding-right: 8px;
-  overflow: visible;
-}
-.bills-table tbody tr:hover td {
+.bills-tabs button:hover {
   background: var(--surface-hover);
 }
-.nowrap {
+.bills-tabs button.is-active {
+  background: var(--primary-hover);
+  color: #fff;
+}
+.bills-tab-count {
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Grupos por vencimento */
+.bill-group {
+  margin-bottom: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+.bill-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-hover);
+}
+.bill-group-head h2 {
+  font-size: 15px;
+  font-weight: 700;
+}
+.bill-group-count {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.bill-group-head strong {
+  margin-left: auto;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.is-overdue .bill-group-head {
+  background: var(--danger-soft);
+  color: #991b1b;
+}
+.is-today .bill-group-head {
+  background: var(--warning-soft);
+  color: #92400e;
+}
+.is-overdue .bill-group-count,
+.is-today .bill-group-count {
+  color: inherit;
+}
+.is-overdue .bill-due {
+  color: #b91c1c;
+}
+.is-today .bill-due {
+  color: #92400e;
+}
+
+.bill-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.bill-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px 130px auto 36px;
+  grid-template-areas: 'main when value pay menu';
+  align-items: center;
+  gap: 16px;
+  padding: 12px 12px 12px 20px;
+}
+.bill-row + .bill-row {
+  border-top: 1px solid var(--border);
+}
+.bill-row:hover {
+  background: var(--surface-hover);
+}
+.bill-main {
+  grid-area: main;
+  min-width: 0;
+}
+.bill-title {
+  display: block;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.bill-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.bill-when {
+  grid-area: when;
+  font-size: 14px;
+  font-weight: 600;
+}
+.bill-value {
+  grid-area: value;
+  font-size: 16px;
+  font-weight: 700;
+  text-align: right;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.bill-pay {
+  grid-area: pay;
+  min-height: 36px;
+}
+.bill-row .row-menu {
+  grid-area: menu;
+}
+.pay-note {
+  margin: 16px 28px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 /* Menu flutuante via Teleport: fixo na viewport, acima de tudo */
@@ -1012,20 +1188,36 @@ onBeforeUnmount(() => {
   z-index: 1200;
 }
 
-@media (max-width: 900px) {
-  .bills-table .col-supplier {
-    display: none;
+@media (max-width: 720px) {
+  .stats-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
   }
-}
-@media (max-width: 640px) {
-  .bills-table .col-venc {
-    display: none;
+  .bills-tabs {
+    flex: 1 0 100%;
   }
-  .products-toolbar .toolbar-select-sort,
-  .products-toolbar .toolbar-select-status {
-    flex: 1 1 45%;
+  .bills-tabs button {
+    flex: 1;
+  }
+  .products-toolbar .toolbar-select-sort {
+    flex: 1 1 100%;
     width: auto;
-    min-width: 0;
+  }
+  .bill-group-head {
+    padding: 12px 16px;
+  }
+  .bill-row {
+    grid-template-columns: minmax(0, 1fr) auto 36px;
+    grid-template-areas:
+      'main value menu'
+      'when pay pay';
+    gap: 10px 12px;
+    padding: 14px 8px 14px 16px;
+  }
+  .bill-pay {
+    margin-right: 8px;
+    min-width: 96px;
+    justify-content: center;
   }
 }
 /* O products.css redefine .modal-content (520px) após o bills.css; força a
@@ -1035,6 +1227,9 @@ onBeforeUnmount(() => {
 }
 #pay-modal .pay-pane {
   padding: 4px 28px;
+}
+#pay-modal .modal-footer {
+  padding-bottom: 20px;
 }
 #pay-modal .pay-info {
   margin-top: 16px;

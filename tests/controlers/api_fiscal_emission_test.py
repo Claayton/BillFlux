@@ -25,6 +25,7 @@ from billflux.services.fiscal.base import (
     FiscalTransportError,
     FiscalValidationError,
     STATUS_AUTHORIZED,
+    STATUS_AWAITING,
     STATUS_CANCELLED,
     STATUS_PENDING,
     STATUS_REJECTED,
@@ -614,3 +615,241 @@ def test_api_test_connection(logged_client, monkeypatch):
     body = response.get_json()
     assert body["ok"] is True
     assert body["code"] == "107"
+
+
+def test_delivery_fee_stays_out_of_fiscal_note():
+    """Taxa de entrega é reembolso do entregador: nota só com os produtos."""
+
+    methods = PaymentMethodRepository().get_active_methods()
+    cash = next(item for item in methods if item.name == "Dinheiro")
+    product = ProductRepository().insert_product(
+        name="Produto com entrega",
+        price=Decimal("10.00"),
+        stock_quantity=10,
+        ncm="22021000",
+    )
+    order = OrderRepository().create_order(
+        [(product.id, 2)],
+        cash.id,
+        delivery={
+            "name": "Maria",
+            "phone": "45999998888",
+            "address": "Rua A, 10",
+            "fee": Decimal("5.00"),
+        },
+    )
+
+    service = FiscalService(
+        provider=BrasilNFeProvider(token="token-de-teste"), config=_config()
+    )
+    request = service._build_request(order, service.config)
+    payload = service.provider.build_payload(request)
+
+    # Venda/caixa: 20 dos produtos + 5 da entrega.
+    assert order.total == Decimal("25.00")
+    # Nota: só os produtos; a taxa não é tributada.
+    assert request.total == Decimal("20.00")
+    assert payload["ValorTotal"] == 20.0
+    assert payload["Pagamentos"][0]["VlPago"] == 20.0
+
+
+@pytest.mark.parametrize("fee, received", [("0", "50.00"), ("5.00", "50.00")])
+def test_change_is_informed_in_fiscal_note(fee, received):
+    """Pago − troco precisa fechar com o total da nota, com ou sem entrega."""
+
+    methods = PaymentMethodRepository().get_active_methods()
+    cash = next(item for item in methods if item.name == "Dinheiro")
+    product = ProductRepository().insert_product(
+        name="Produto com troco",
+        price=Decimal("30.00"),
+        stock_quantity=10,
+        ncm="22021000",
+    )
+    order = OrderRepository().create_order(
+        [(product.id, 1)],
+        cash.id,
+        payments=[(cash.id, Decimal(received))],
+        delivery={"fee": Decimal(fee)},
+    )
+    service = FiscalService(provider=FakeProvider(), config=_config())
+    request = service._build_request(order, _config())
+
+    assert request.total == Decimal("30.00")
+    payment = request.payments[0]
+    assert payment.change == Decimal(received) - Decimal("30.00") - Decimal(fee)
+    assert payment.amount - payment.change == request.total
+    payload = BrasilNFeProvider("token").build_payload(request)
+    assert payload["Pagamentos"][0]["VlTroco"] == float(payment.change)
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (STATUS_AUTHORIZED, 409),
+        (STATUS_AWAITING, 409),
+        (STATUS_PENDING, 200),
+        (STATUS_REJECTED, 200),
+    ],
+)
+def test_api_sale_edit_blocked_by_active_note(logged_client, status, expected):
+    """Só nota autorizada/em autorização trava a edição da venda."""
+    product, method, order = _make_order()
+    repository = FiscalDocumentRepository()
+    document = repository.create_pending(order.id, "fake", "homologacao")
+    repository.update(document.id, status=status)
+
+    response = logged_client.put(
+        f"/api/sales/orders/{order.id}",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+        },
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == expected
+    total = Decimal("20.00") if expected == 409 else Decimal("10.00")
+    assert OrderRepository().get_order(order.id).total == total
+
+
+# ------------------------------------------------- Envio interrompido/simultâneo
+def _authorized_query():
+    return FiscalQueryResult(
+        found=True,
+        status=STATUS_AUTHORIZED,
+        access_key=ACCESS_KEY,
+        protocol="135260000000009",
+    )
+
+
+def _expire_sending(document_id):
+    """Simula a queda do servidor: o envio ficou aberto há mais de 2 min."""
+    from datetime import datetime, timedelta
+
+    from billflux.infra.config.database import get_session
+    from billflux.infra.entities.fiscal_document import FiscalDocument
+
+    with get_session() as session:
+        model = session.get(FiscalDocument, document_id)
+        model.updated_at = datetime.now() - timedelta(minutes=3)
+        session.add(model)
+        session.commit()
+
+
+class CrashProvider(FakeProvider):
+    """O processo morre depois de a nota sair (nada mais é gravado)."""
+
+    def emit(self, request):
+        self.emit_calls.append(request)
+        raise KeyboardInterrupt
+
+
+def _crashed_emission():
+    _, method, order = _make_order()
+    with pytest.raises(KeyboardInterrupt):
+        FiscalService(provider=CrashProvider(), config=_config()).emitir(order.id)
+    document = FiscalDocumentRepository().get_by_order(order.id)
+    assert document.status == STATUS_AWAITING
+    return method, order, document
+
+
+def test_crash_during_emission_queries_before_resending():
+    _, order, document = _crashed_emission()
+    provider = FakeProvider()
+    provider.query_result = _authorized_query()
+    service = FiscalService(provider=provider, config=_config())
+
+    # logo após a queda, o envio ainda pode estar em curso: não faz nada
+    assert service.emitir(order.id).status == STATUS_AWAITING
+    assert provider.query_calls == [] and provider.emit_calls == []
+
+    _expire_sending(document.id)
+    assert service.emitir(order.id).status == STATUS_AUTHORIZED
+    assert provider.emit_calls == []
+
+
+def test_second_emission_while_sending_does_not_duplicate():
+    _, _, order = _make_order()
+    second = FakeProvider()
+
+    class SlowProvider(FakeProvider):
+        def emit(self, request):
+            # outra tela tenta emitir enquanto esta espera a SEFAZ
+            other = FiscalService(provider=second, config=_config())
+            assert other.emitir(order.id).status == STATUS_AWAITING
+            other.reemitir_pendentes(force=True)
+            return super().emit(request)
+
+    document = FiscalService(provider=SlowProvider(), config=_config()).emitir(order.id)
+
+    assert document.status == STATUS_AUTHORIZED
+    assert second.emit_calls == [] and second.query_calls == []
+
+
+def test_claim_fails_when_document_changed():
+    _, _, order = _make_order()
+    repository = FiscalDocumentRepository()
+    stale = repository.create_pending(order.id, "fake", "homologacao")
+
+    assert repository.claim(stale, status=STATUS_AWAITING) is not None
+    assert repository.claim(stale, status=STATUS_AWAITING) is None
+
+
+@pytest.mark.parametrize(
+    "query, status",
+    [
+        (_authorized_query(), 409),
+        (FiscalTransportError("sem internet"), 409),
+        (FiscalQueryResult(found=False), 200),
+    ],
+)
+def test_api_sale_edit_confirms_uncertain_note(
+    logged_client, monkeypatch, query, status
+):
+    """Falha de rede na emissão: só edita se a nota não foi autorizada."""
+    provider = FakeProvider()
+    _prepare_api(monkeypatch, provider)
+    product, method, order = _make_order()
+    provider.emit_result = FiscalTransportError("timeout")
+    FiscalService().emitir(order.id)
+    provider.query_result = query
+
+    response = logged_client.put(
+        f"/api/sales/orders/{order.id}",
+        json={
+            "method_id": method.id,
+            "items": [{"product_id": product.id, "quantity": 1}],
+        },
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "query, status, provider_cancels",
+    [
+        (_authorized_query(), 200, 1),
+        (FiscalTransportError("sem internet"), 400, 0),
+        (FiscalQueryResult(found=False), 200, 0),
+    ],
+)
+def test_api_sale_cancel_confirms_uncertain_note(
+    logged_client, monkeypatch, query, status, provider_cancels
+):
+    """Cancelar a venda não pode deixar uma nota autorizada para trás."""
+    _, order, document = _crashed_emission()
+    _expire_sending(document.id)
+    provider = FakeProvider()
+    _prepare_api(monkeypatch, provider)
+    provider.query_result = query
+
+    response = logged_client.post(
+        f"/api/sales/orders/{order.id}/cancel",
+        json={"reason": "Cliente desistiu da compra do item."},
+        headers={"X-CSRFToken": _csrf(logged_client)},
+    )
+
+    assert response.status_code == status
+    assert OrderRepository().get_order(order.id).cancelled is (status == 200)
+    assert len(provider.cancel_calls) == provider_cancels

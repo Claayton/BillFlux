@@ -602,7 +602,18 @@ async function saveEditManual() {
   }
 }
 
+// Nota autorizada (ou em autorização) trava a edição; a API também recusa.
+function editLocked(sale) {
+  return ['autorizada', 'pendente_autorizacao'].includes(sale.fiscal?.status)
+}
+
 function openEditPdv(sale) {
+  if (editLocked(sale)) {
+    ElMessage.warning(
+      'Venda com NFC-e autorizada ou em autorização não pode ser editada. Cancele a venda e refaça.'
+    )
+    return
+  }
   editPdvId.value = sale.id
 }
 
@@ -1012,7 +1023,8 @@ onBeforeUnmount(clearEyeTimer)
                     v-if="!sale.cancelled"
                     type="button"
                     class="icon-btn"
-                    title="Editar venda"
+                    :class="{ 'is-locked': editLocked(sale) }"
+                    :title="editLocked(sale) ? 'Venda com NFC-e: não pode ser editada' : 'Editar venda'"
                     @click="sale.kind === 'pdv' ? openEditPdv(sale) : openEditManual(sale)"
                   >
                     <i class="fas fa-pen"></i>
@@ -1523,5 +1535,9 @@ onBeforeUnmount(clearEyeTimer)
 .pagination-actions {
   display: inline-flex;
   gap: 8px;
+}
+.icon-btn.is-locked {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

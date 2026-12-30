@@ -15,6 +15,14 @@ const methods = ref([])
 const cart = ref([])
 const methodId = ref(null)
 const obs = ref('')
+const discount = ref(0)
+const deliveryFee = ref(0)
+// Pagamento dividido: [{ method_id, amount }] com o valor mascarado ('10,00').
+// Vazio = forma única (methodId).
+const splitPayments = ref([])
+// true quando a venda era dividida e o operador escolheu uma forma única
+const splitReplaced = ref(false)
+let nextKey = 0
 const saving = ref(false)
 const loading = ref(true)
 
@@ -22,7 +30,38 @@ const search = ref('')
 const suggestions = ref([])
 const highlighted = ref(-1)
 
-const cartTotal = computed(() => cart.value.reduce((sum, i) => sum + i.price * i.qty, 0))
+const cartTotal = computed(() => {
+  const subtotal = cart.value.reduce((sum, i) => sum + i.price * i.qty, 0)
+  const total = subtotal - discount.value + deliveryFee.value
+  return Math.max(0, Math.round(total * 100) / 100)
+})
+
+const splitReceived = computed(() => {
+  const sum = splitPayments.value.reduce((acc, p) => acc + (moneyToDecimal(p.amount) || 0), 0)
+  return Math.round(sum * 100) / 100
+})
+
+function toMask(value) {
+  return maskMoney(String(Math.round(value * 100)))
+}
+
+function methodName(id) {
+  return methods.value.find((m) => m.id === id)?.name || 'Forma inativa'
+}
+
+function onSplitInput(event, payment) {
+  payment.amount = maskMoney(event.target.value)
+  event.target.value = payment.amount
+}
+
+// Escolher uma forma única desfaz a divisão.
+function pickMethod(id) {
+  if (splitPayments.value.length) {
+    splitPayments.value = []
+    splitReplaced.value = true
+  }
+  methodId.value = id
+}
 
 function formatBRL(value) {
   return brl(value)
@@ -53,11 +92,16 @@ function removeItem(item) {
 }
 
 function addProduct(product) {
-  const existing = cart.value.find((i) => i.product_id === product.id)
+  // só soma na linha da mesma apresentação: produto avulso não vira caixa
+  const existing = cart.value.find(
+    (i) => i.product_id === product.id && i.factor === 1 && i.price === product.price
+  )
   if (existing) {
     incQty(existing)
   } else {
     cart.value.push({
+      key: ++nextKey,
+      id: null,
       product_id: product.id,
       name: product.name,
       price: product.price,
@@ -110,6 +154,8 @@ async function load() {
     methods.value = pdvData.methods
     const order = orderData.order
     cart.value = order.items.map((item) => ({
+      key: ++nextKey,
+      id: item.id,
       product_id: item.product_id,
       name: item.name,
       price: item.unit_price,
@@ -119,6 +165,13 @@ async function load() {
     }))
     methodId.value = order.method_id
     obs.value = order.obs || ''
+    discount.value = order.discount || 0
+    deliveryFee.value = order.delivery_fee || 0
+    const payments = order.payments || []
+    splitPayments.value =
+      payments.length > 1
+        ? payments.map((p) => ({ method_id: p.method_id, amount: toMask(p.amount) }))
+        : []
   } catch (error) {
     ElMessage.error(error.message)
   } finally {
@@ -131,17 +184,32 @@ async function save() {
     ElMessage.warning('Adicione ao menos um item.')
     return
   }
-  if (!methodId.value) {
+  if (!splitPayments.value.length && !methodId.value) {
     ElMessage.warning('Selecione a forma de pagamento.')
     return
   }
+  if (splitPayments.value.length && splitReceived.value < cartTotal.value) {
+    ElMessage.warning(
+      'Falta ' + brl(cartTotal.value - splitReceived.value) + ' para fechar o valor.'
+    )
+    return
+  }
+  const payload = {
+    method_id: methodId.value,
+    obs: obs.value,
+    items: cart.value.map((i) => ({ id: i.id, product_id: i.product_id, quantity: i.qty })),
+  }
+  if (splitPayments.value.length) {
+    payload.payments = splitPayments.value
+      .map((p) => ({ method_id: p.method_id, amount: moneyToDecimal(p.amount) || 0 }))
+      .filter((p) => p.amount > 0)
+      .map((p) => ({ ...p, amount: p.amount.toFixed(2) }))
+  } else if (splitReplaced.value && cartTotal.value > 0) {
+    payload.payments = [{ method_id: methodId.value, amount: cartTotal.value.toFixed(2) }]
+  }
   saving.value = true
   try {
-    await api.put(`/sales/orders/${props.orderId}`, {
-      method_id: methodId.value,
-      obs: obs.value,
-      items: cart.value.map((i) => ({ product_id: i.product_id, quantity: i.qty })),
-    })
+    await api.put(`/sales/orders/${props.orderId}`, payload)
     emit('saved')
   } catch (error) {
     ElMessage.error(error.message)
@@ -198,7 +266,7 @@ onMounted(load)
             Nenhum item no pedido. Adicione um produto acima.
           </div>
 
-          <div v-for="item in cart" :key="item.product_id" class="sale-edit-item">
+          <div v-for="item in cart" :key="item.key" class="sale-edit-item">
             <span class="sale-edit-item-name">{{ item.name }}</span>
             <span class="sale-edit-item-price">{{ brl(item.price) }} / un</span>
             <span class="sale-edit-item-qty">
@@ -215,14 +283,29 @@ onMounted(load)
 
         <div class="sale-edit-block">
           <h3>Forma de pagamento</h3>
+          <div v-if="splitPayments.length" class="sale-edit-split">
+            <label v-for="p in splitPayments" :key="p.method_id" class="sale-edit-split-row">
+              <span>{{ methodName(p.method_id) }}</span>
+              <input
+                :value="p.amount"
+                type="text"
+                inputmode="numeric"
+                placeholder="0,00"
+                @input="onSplitInput($event, p)"
+              />
+            </label>
+            <p class="sale-edit-split-hint">
+              Pagamento dividido. Escolha uma forma abaixo para usar só ela.
+            </p>
+          </div>
           <div class="pdv-methods">
             <button
               v-for="m in methods"
               :key="m.id"
               type="button"
               class="pdv-method"
-              :class="{ 'is-selected': methodId === m.id }"
-              @click="methodId = m.id"
+              :class="{ 'is-selected': !splitPayments.length && methodId === m.id }"
+              @click="pickMethod(m.id)"
             >
               {{ m.name }}
             </button>
@@ -234,6 +317,14 @@ onMounted(load)
           <input v-model="obs" type="text" placeholder="Opcional..." autocomplete="off" />
         </div>
 
+        <div v-if="discount > 0" class="sale-edit-extra">
+          <span>Desconto</span>
+          <span>&minus; {{ brl(discount) }}</span>
+        </div>
+        <div v-if="deliveryFee > 0" class="sale-edit-extra">
+          <span>Taxa de entrega</span>
+          <span>{{ brl(deliveryFee) }}</span>
+        </div>
         <div class="sale-edit-total">
           <span>Total</span>
           <strong>{{ brl(cartTotal) }}</strong>
@@ -352,6 +443,37 @@ onMounted(load)
 }
 .sale-edit-item-remove:hover {
   color: var(--danger);
+}
+.sale-edit-split {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.sale-edit-split-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 14px;
+}
+.sale-edit-split-row input {
+  width: 120px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: 14px;
+  text-align: right;
+}
+.sale-edit-split-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.sale-edit-extra {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  color: var(--text-secondary);
 }
 .sale-edit-total {
   display: flex;

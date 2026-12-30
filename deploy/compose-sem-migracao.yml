@@ -1,0 +1,5 @@
+# Usado só ao voltar de versão (deploy/deploy.sh): sobe a API sem o Alembic.
+services:
+  api:
+    volumes:
+      - ./deploy/entrypoint-sem-migracao.sh:/usr/local/bin/docker-entrypoint.sh:ro

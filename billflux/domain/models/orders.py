@@ -13,5 +13,9 @@ Order = namedtuple(
         "cancelled",
         "discount",
         "customer_id",
+        "delivery_name",
+        "delivery_phone",
+        "delivery_address",
+        "delivery_fee",
     ],
 )

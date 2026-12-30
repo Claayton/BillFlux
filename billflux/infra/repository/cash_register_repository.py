@@ -2,15 +2,19 @@
 
 import json
 from datetime import datetime
+from decimal import Decimal
 from typing import Dict, List, Optional
 
-from sqlalchemy import func
 from sqlmodel import select
 from billflux.infra.config.database import get_session
 from billflux.infra.entities.cash_register import CashRegister as CashRegisterModel
 from billflux.infra.entities.order import Order as OrderModel
 from billflux.infra.entities.order_payment import OrderPayment as OrderPaymentModel
+from billflux.infra.entities.payment_method import (
+    PaymentMethod as PaymentMethodModel,
+)
 from billflux.domain.models.cash_registers import CashRegister
+from billflux.services.change import is_cash_name, split_change
 
 
 def _to_domain(cr: CashRegisterModel) -> CashRegister:
@@ -133,7 +137,9 @@ class CashRegisterRepository:
             session.close()
 
     def compute_system_totals(self, opened_at: str, closed_at: str) -> Dict[str, float]:
-        """Soma os valores por forma de pagamento entre opened_at e closed_at."""
+        """Soma o que entrou por forma de pagamento entre opened_at e closed_at.
+
+        O troco é descontado: nota de R$ 50 numa venda de R$ 30 soma R$ 30."""
 
         def _parse(value):
             if isinstance(value, datetime):
@@ -148,8 +154,10 @@ class CashRegisterRepository:
             with session:
                 rows = session.execute(
                     select(
+                        OrderModel.id,
+                        OrderModel.total,
                         OrderPaymentModel.payment_method_id,
-                        func.sum(OrderPaymentModel.amount),
+                        OrderPaymentModel.amount,
                     )
                     .join(OrderModel, OrderModel.id == OrderPaymentModel.order_id)
                     .where(
@@ -157,8 +165,26 @@ class CashRegisterRepository:
                         OrderModel.created_at <= closed,
                         OrderModel.cancelled == False,  # noqa: E712
                     )
-                    .group_by(OrderPaymentModel.payment_method_id)
+                    .order_by(OrderPaymentModel.id)
                 ).fetchall()
-                return {str(row[0]): float(row[1]) for row in rows}
+                cash_ids = {
+                    method.id
+                    for method in session.exec(select(PaymentMethodModel)).all()
+                    if is_cash_name(method.name)
+                }
+
+                orders = {}
+                for order_id, total, method_id, amount in rows:
+                    payments = orders.setdefault(order_id, (total, []))[1]
+                    payments.append((method_id, amount))
+
+                totals = {}
+                for total, payments in orders.values():
+                    for method_id, amount, change in split_change(
+                        payments, total, cash_ids
+                    ):
+                        key = str(method_id)
+                        totals[key] = totals.get(key, Decimal("0")) + amount - change
+                return {key: float(value) for key, value in totals.items()}
         finally:
             session.close()

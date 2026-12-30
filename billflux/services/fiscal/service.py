@@ -33,6 +33,27 @@ from billflux.services.fiscal.builder import build_request
 from billflux.services.fiscal.config import FiscalConfig, load_config
 from billflux.services.fiscal.factory import get_provider
 
+#: Marca (em error_code) de nota cujo envio está em curso.
+SENDING_CODE = "enviando"
+#: Depois disso, um envio sem resposta é tratado como interrompido (queda do
+#: servidor) e a próxima tentativa consulta o provedor antes de reenviar.
+SENDING_LEASE = timedelta(minutes=2)
+
+
+def _is_sending(document) -> bool:
+    return (
+        document.status == STATUS_AWAITING
+        and document.error_code == SENDING_CODE
+        and datetime.now() - document.updated_at < SENDING_LEASE
+    )
+
+
+def _is_uncertain(document) -> bool:
+    """True se a nota pode ter sido autorizada sem o BeeFlux saber."""
+    return document.status == STATUS_AWAITING or (
+        document.status == STATUS_PENDING and document.retry_count > 0
+    )
+
 
 def _retry_delay(retry_count: int) -> timedelta:
     attempt = max(retry_count, 1)
@@ -88,7 +109,7 @@ class FiscalService:
 
         if document.status == STATUS_AWAITING or document.retry_count > 0:
             return self.reenviar(document.id)
-        return self._attempt(document, order)
+        return self._attempt(document)
 
     def reenviar(self, document_id: int):
         """Reenvia uma nota pendente consultando antes para não duplicar."""
@@ -100,6 +121,8 @@ class FiscalService:
             return document
         if document.status == STATUS_CANCELLED:
             raise FiscalValidationError("Nota cancelada não pode ser reenviada.")
+        if _is_sending(document):
+            return document
 
         order = OrderRepository().get_order(document.order_id)
         if not order:
@@ -124,7 +147,7 @@ class FiscalService:
             if updated is not None:
                 return updated
 
-        return self._attempt(document, order)
+        return self._attempt(document)
 
     def reemitir_pendentes(self, limit: int = 50, force: bool = False) -> dict:
         """Reenvia em lote (usado pelo botão manual e pelo cron/systemd)."""
@@ -194,8 +217,24 @@ class FiscalService:
             "documents": details,
         }
 
-    def _attempt(self, document, order):
+    def _attempt(self, document):
         config = self.config
+
+        # Registra o envio ANTES de chamar o provedor: se o servidor cair no
+        # meio, a nota fica "em autorização" e a próxima tentativa consulta.
+        claimed = self.repository.claim(
+            document,
+            status=STATUS_AWAITING,
+            error_code=SENDING_CODE,
+            error_message="Emissão em andamento.",
+            next_retry_at=datetime.now() + SENDING_LEASE,
+        )
+        if claimed is None:
+            return self.repository.get(document.id)
+        document = claimed
+
+        # Relê a venda: ela pode ter mudado enquanto a consulta esperava.
+        order = OrderRepository().get_order(document.order_id)
 
         try:
             if config.missing:
@@ -295,6 +334,39 @@ class FiscalService:
             return self.provider.query(access_key=document.access_key)
         return self.provider.query(identifier=f"VENDA-{document.order_id}")
 
+    def confirmar_situacao(self, document):
+        """Tira a dúvida de uma nota que pode ter sido autorizada sem resposta.
+
+        Devolve a nota atualizada. Levanta FiscalError se há envio em curso ou
+        se o provedor não responde: sem confirmação, a venda não pode mudar."""
+
+        if not _is_uncertain(document):
+            return document
+        if _is_sending(document):
+            raise FiscalValidationError(
+                "A nota desta venda está sendo emitida. Aguarde e tente de novo."
+            )
+        try:
+            query = self._consult(document)
+        except (FiscalConfigError, FiscalTransportError) as error:
+            raise FiscalTransportError(
+                "Não foi possível confirmar se a nota desta venda foi "
+                f"autorizada. Tente de novo em instantes. ({error})"
+            ) from error
+
+        updated = self._apply_query(document, query)
+        if updated is not None:
+            return updated
+        if document.status == STATUS_AWAITING and not document.access_key:
+            # O envio interrompido não chegou ao provedor.
+            return self.repository.update(
+                document.id,
+                status=STATUS_PENDING,
+                error_code="",
+                error_message="A nota não chegou a ser emitida.",
+            )
+        return document
+
     def _apply_query(self, document, query: FiscalQueryResult):
         if not query.found:
             return None
@@ -363,6 +435,10 @@ class FiscalService:
         if document.status == STATUS_CANCELLED:
             return document
 
+        document = self.confirmar_situacao(document)
+        if document.status == STATUS_CANCELLED:
+            return document
+
         if document.status in (STATUS_PENDING, STATUS_REJECTED, STATUS_DENIED):
             return self.repository.update(
                 document.id,
@@ -400,6 +476,10 @@ class FiscalService:
 
         document = self.repository.get_by_order(order_id)
         if not document or document.status == STATUS_CANCELLED:
+            return document
+
+        document = self.confirmar_situacao(document)
+        if document.status == STATUS_CANCELLED:
             return document
 
         if document.status in (STATUS_PENDING, STATUS_REJECTED, STATUS_DENIED):

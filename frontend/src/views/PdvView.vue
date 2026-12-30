@@ -37,6 +37,15 @@ const discountType = ref('percent')
 const discountInput = ref('')
 const discount = ref(null)
 
+// Entrega: dados opcionais + taxa que entra no total da venda (fora da NFC-e).
+const deliveryOpen = ref(false)
+const deliveryForm = ref({ name: '', phone: '', address: '', fee: '' })
+const delivery = ref(null)
+const deliveryFee = computed(() => {
+  const fee = Number(delivery.value?.fee || 0)
+  return Number.isFinite(fee) && fee > 0 ? fee : 0
+})
+
 const searchInput = ref(null)
 const cart = ref(new Map())
 
@@ -51,13 +60,27 @@ const tabPrint = ref(null) // detalhe da comanda na tela de impressão
 const tabConfirm = ref(null) // comanda aguardando confirmação de cancelamento
 const tabBusy = ref(false) // abrindo/selecionando/fechando/cancelando
 const tabSyncing = ref(false) // sincronização de itens em andamento
+const tabSyncError = ref(false) // última sincronização falhou (itens não salvos)
 let minimizeOnPrint = false // imprimir a comanda ativa minimiza depois
 
 const cartItems = computed(() => Array.from(cart.value.values()))
 const cartCount = computed(() => cartItems.value.reduce((sum, item) => sum + item.qty, 0))
 const cartTotal = computed(() => Math.round(cartItems.value.reduce((sum, item) => sum + item.price * item.qty, 0) * 100) / 100)
 const countLabel = computed(() => cartCount.value + (cartCount.value === 1 ? ' item' : ' itens'))
-const cartTotalAfter = computed(() => Math.round(Math.max(0, cartTotal.value - (discount.value || 0)) * 100) / 100)
+const cartTotalAfter = computed(() =>
+  Math.round(
+    Math.max(0, cartTotal.value - (discount.value || 0) + deliveryFee.value) * 100
+  ) / 100
+)
+
+// Prévia enquanto o operador digita a taxa no modal de entrega.
+const deliveryFormFee = computed(() => moneyToDecimal(deliveryForm.value.fee) || 0)
+const deliveryFormTotal = computed(
+  () =>
+    Math.round(
+      Math.max(0, cartTotal.value - (discount.value || 0) + deliveryFormFee.value) * 100
+    ) / 100
+)
 
 // Pagamentos preenchidos no fechamento (valor > 0).
 const paymentsEntered = computed(() =>
@@ -202,14 +225,83 @@ function changeQty(key, delta) {
 
 function removeItem(key) {
   cart.value.delete(key)
-  if (cart.value.size === 0) discount.value = null
+  if (cart.value.size === 0) {
+    discount.value = null
+    delivery.value = null
+  }
   scheduleTabSync()
 }
 
 // ---------- Comandas (tabs) ----------
+// O PDV tem uma aba "Venda balcão" e uma por comanda. Cada aba guarda o seu
+// cliente, desconto e entrega; o carrinho do balcão espera enquanto o operador
+// atende uma comanda (os itens das comandas ficam no servidor).
+//
 // Enquanto uma comanda está aberta no PDV, o carrinho É a comanda: cada
 // mutação é sincronizada com o backend (PUT /tabs/<id>/items), de forma
 // serializada/coalescida — não depende só do estado local do navegador.
+
+const COUNTER_STORAGE_KEY = 'pdv.counter'
+const parkedCounter = ref(null) // venda balcão em espera (null = está na tela)
+const tabDrafts = new Map() // id da comanda -> { customer, discount, delivery }
+
+const sortedTabs = computed(() => [...tabsList.value].sort((a, b) => a.number - b.number))
+const counterSummary = computed(() => {
+  const items = parkedCounter.value ? parkedCounter.value.items : activeTab.value ? [] : cartItems.value
+  const count = items.reduce((sum, item) => sum + item.qty, 0)
+  if (!count) return 'Livre'
+  const total = items.reduce((sum, item) => sum + item.price * item.qty, 0)
+  return `${count} ${count === 1 ? 'item' : 'itens'} · ${formatBRL(total)}`
+})
+
+function currentDraft() {
+  return {
+    customer: selectedCustomer.value,
+    discount: discount.value,
+    delivery: delivery.value,
+  }
+}
+
+function applyDraft(draft) {
+  selectedCustomer.value = draft?.customer || null
+  customerSearch.value = draft?.customer?.name || ''
+  showCustomerDropdown.value = false
+  discount.value = draft?.discount || null
+  delivery.value = draft?.delivery || null
+}
+
+/** Guarda a aba atual antes de trocar. */
+function parkCurrent() {
+  if (activeTab.value) {
+    tabDrafts.set(activeTab.value.id, currentDraft())
+    return
+  }
+  parkedCounter.value = { items: cartItems.value, ...currentDraft() }
+  // sobrevive a recarregar a página durante o atendimento da comanda
+  sessionStorage.setItem(COUNTER_STORAGE_KEY, JSON.stringify(parkedCounter.value))
+}
+
+/** Volta para a venda balcão, com o carrinho que ficou esperando. */
+function showCounter() {
+  const parked = parkedCounter.value
+  activeTab.value = null
+  tabSyncError.value = false
+  cart.value = new Map((parked?.items || []).map((item) => [item.key, item]))
+  applyDraft(parked)
+  parkedCounter.value = null
+  sessionStorage.removeItem(TAB_STORAGE_KEY)
+  sessionStorage.removeItem(COUNTER_STORAGE_KEY)
+  nextTick(() => searchInput.value?.focus())
+}
+
+function readParkedCounter() {
+  try {
+    const parked = JSON.parse(sessionStorage.getItem(COUNTER_STORAGE_KEY) || 'null')
+    return parked && Array.isArray(parked.items) ? parked : null
+  } catch {
+    return null
+  }
+}
 
 function buildTabItemsPayload() {
   return cartItems.value.map((item) => ({
@@ -245,9 +337,13 @@ async function runTabSync() {
       })
       if (activeTab.value && activeTab.value.id === tabId) {
         activeTab.value = { ...activeTab.value, ...data.tab }
+        const listed = tabsList.value.find((t) => t.id === tabId)
+        if (listed) listed.total = data.tab.total
       }
+      tabSyncError.value = false
     } while (tabSyncDirty)
   } catch (error) {
+    tabSyncError.value = true
     ElMessage.error(error.message)
   } finally {
     tabSyncInFlight = false
@@ -255,29 +351,41 @@ async function runTabSync() {
   }
 }
 
-/** Espera a sincronização pendente terminar (fechar/sair/compartilhar). */
+/**
+ * Espera a comanda atual terminar de salvar, tentando de novo se falhou.
+ * Devolve false quando ainda há itens não salvos: não troque de aba.
+ */
 async function flushTabSync() {
-  let guard = 0
-  while ((tabSyncInFlight || tabSyncDirty) && guard++ < 100) {
-    if (tabSyncInFlight) {
-      await tabSyncPromise
-    } else {
-      scheduleTabSync()
+  if (!activeTab.value) return true
+  if (tabSyncError.value && !tabSyncInFlight) scheduleTabSync()
+  while (tabSyncInFlight) await tabSyncPromise
+  if (!tabSyncError.value) return true
+  // Fechada/cancelada em outro terminal: não há mais o que salvar.
+  try {
+    const data = await api.get(`/tabs/${activeTab.value.id}`)
+    if (data.tab.status !== TAB_STATUS.OPEN) {
+      ElMessage.warning(
+        `Comanda ${tabLabel(data.tab.number)} já foi encerrada em outro terminal.`
+      )
+      refreshTabs()
+      return true
     }
+  } catch {
+    /* sem conexão: os itens continuam na tela */
   }
+  return false
 }
 
 /** Carrega os itens da comanda no carrinho e assume o contexto no PDV. */
 function enterTab(tab) {
-  cart.value.clear()
-  discount.value = null
+  const items = new Map()
   for (const item of tab.items || []) {
     const product = byId(item.product_id)
     const unit = product
       ? (product.units || []).find((u) => u.id === item.unit_id)
       : null
     const unitId = item.unit_id || 0
-    cart.value.set(cartKey(item.product_id, unitId), {
+    items.set(cartKey(item.product_id, unitId), {
       id: item.product_id,
       key: cartKey(item.product_id, unitId),
       name: item.name,
@@ -290,10 +398,19 @@ function enterTab(tab) {
       hasMultipleUnits: product ? (product.units || []).length > 1 : false,
     })
   }
+  cart.value = items
+  applyDraft(tabDrafts.get(tab.id))
+  tabSyncError.value = false
   activeTab.value = tab
   sessionStorage.setItem(TAB_STORAGE_KEY, String(tab.id))
   tabListOpen.value = false
-  searchInput.value?.focus()
+  nextTick(() => {
+    searchInput.value?.focus()
+    const el = document.querySelector('.pdv-context.is-active')
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  })
 }
 
 async function refreshTabs() {
@@ -306,17 +423,27 @@ async function refreshTabs() {
 }
 
 function openTabModal() {
-  if (!cart.value.size || activeTab.value || tabBusy.value) return
+  if (tabBusy.value) return
   tabOpenModal.value = true
 }
 
-async function confirmOpenTab({ identification, print }) {
+async function confirmOpenTab({ identification, print, moveItems }) {
   tabBusy.value = true
   try {
+    if (!(await flushTabSync())) return
+    // só o carrinho do balcão pode virar comanda
+    const moving = moveItems && !activeTab.value
     const data = await api.post('/tabs', {
       identification,
-      items: buildTabItemsPayload(),
+      items: moving ? buildTabItemsPayload() : [],
     })
+    if (moving) {
+      // cliente, desconto e entrega acompanham os itens
+      tabDrafts.set(data.tab.id, currentDraft())
+      cart.value = new Map()
+      applyDraft(null)
+    }
+    parkCurrent()
     // entra no contexto: o carrinho passa a espelhar a comanda no servidor
     // (obrigatório: PUT /items substitui a lista inteira)
     enterTab(data.tab)
@@ -342,19 +469,22 @@ async function openTabList() {
 }
 
 async function selectTab(tab) {
+  if (tabBusy.value || finishing.value) return
   if (activeTab.value && activeTab.value.id === tab.id) {
     tabListOpen.value = false
     return
   }
   tabBusy.value = true
   try {
-    if (activeTab.value) await flushTabSync()
     const data = await api.get(`/tabs/${tab.id}`)
     if (data.tab.status !== TAB_STATUS.OPEN) {
       ElMessage.warning(`Comanda ${tabLabel(tab.number)} não está mais aberta.`)
       refreshTabs()
       return
     }
+    // por último: pega também o que foi lançado enquanto a outra carregava
+    if (!(await flushTabSync())) return
+    parkCurrent()
     enterTab(data.tab)
     refreshTabs()
   } catch (error) {
@@ -364,25 +494,23 @@ async function selectTab(tab) {
   }
 }
 
-/** Sair sem fechar: grava o que mudou e libera o PDV pro próximo cliente. */
+/** Volta ao balcão sem fechar a comanda: ela já está salva no servidor. */
 async function leaveTab() {
+  if (!activeTab.value || tabBusy.value || finishing.value) return
   tabBusy.value = true
   try {
-    await flushTabSync()
+    if (!(await flushTabSync())) return
+    parkCurrent()
+    showCounter()
   } finally {
     tabBusy.value = false
   }
-  cart.value.clear()
-  discount.value = null
-  activeTab.value = null
-  sessionStorage.removeItem(TAB_STORAGE_KEY)
-  searchInput.value?.focus()
 }
 
 async function reprintActiveTab() {
   if (!activeTab.value) return
-  await flushTabSync()
-  // ao imprimir a comanda ativa, minimiza depois de imprimir (não fecha)
+  if (!(await flushTabSync())) return
+  // ao imprimir a comanda ativa, volta ao balcão depois de imprimir (não fecha)
   minimizeOnPrint = true
   tabPrint.value = activeTab.value
 }
@@ -395,6 +523,11 @@ async function printTabFromList(tab) {
   } catch (error) {
     ElMessage.error(error.message)
   }
+}
+
+function closeTabPrint() {
+  minimizeOnPrint = false
+  tabPrint.value = null
 }
 
 function onTabPrinted(tabData) {
@@ -424,12 +557,8 @@ async function confirmCancelTab() {
     ElMessage.success(`Comanda ${tabLabel(tab.number)} cancelada.`)
     tabConfirm.value = null
     tabListOpen.value = false
-    if (activeTab.value && activeTab.value.id === tab.id) {
-      cart.value.clear()
-      discount.value = null
-      activeTab.value = null
-      sessionStorage.removeItem(TAB_STORAGE_KEY)
-    }
+    tabDrafts.delete(tab.id)
+    if (activeTab.value && activeTab.value.id === tab.id) showCounter()
     refreshTabs()
   } catch (error) {
     ElMessage.error(error.message)
@@ -438,8 +567,14 @@ async function confirmCancelTab() {
   }
 }
 
-/** Restaura a comanda em atendimento após recarregar a página. */
+/** Restaura a comanda em atendimento (e o balcão) após recarregar a página. */
 async function restoreActiveTab() {
+  parkedCounter.value = readParkedCounter()
+  await restoreTabFromStorage()
+  if (!activeTab.value && parkedCounter.value) showCounter()
+}
+
+async function restoreTabFromStorage() {
   const raw = sessionStorage.getItem(TAB_STORAGE_KEY)
   if (!raw) return
   const tabId = Number(raw)
@@ -658,7 +793,9 @@ function onSearchKeydown(event) {
           : (highlighted.value - 1 + suggestions.value.length) % suggestions.value.length
       )
     }
-  } else if (event.key === 'Escape') {
+  } else if (event.key === 'Escape' && (suggestions.value.length || search.value)) {
+    event.preventDefault() // só limpa a busca; não sai da comanda
+    search.value = ''
     suggestions.value = []
   }
 }
@@ -715,6 +852,51 @@ function clearDiscount() {
   discount.value = null
   discountInput.value = ''
   discountOpen.value = false
+}
+
+// ---------- Entrega (F9) ----------
+function openDelivery() {
+  if (cart.value.size === 0) return
+  deliveryForm.value = {
+    name: delivery.value?.name || '',
+    phone: delivery.value?.phone || '',
+    address: delivery.value?.address || '',
+    fee: delivery.value?.fee
+      ? maskMoney(String(Math.round(delivery.value.fee * 100)))
+      : '',
+  }
+  deliveryOpen.value = true
+}
+
+function onDeliveryFeeInput(event) {
+  deliveryForm.value.fee = maskMoney(event.target.value)
+}
+
+function applyDelivery() {
+  const fee = moneyToDecimal(deliveryForm.value.fee) || 0
+  if (fee < 0) {
+    ElMessage.warning('Taxa de entrega inválida.')
+    return
+  }
+  const data = {
+    name: (deliveryForm.value.name || '').trim(),
+    phone: (deliveryForm.value.phone || '').trim(),
+    address: (deliveryForm.value.address || '').trim(),
+    fee: Math.round(fee * 100) / 100,
+  }
+  if (!data.name && !data.phone && !data.address && data.fee <= 0) {
+    delivery.value = null
+  } else {
+    delivery.value = data
+  }
+  deliveryOpen.value = false
+  nextTick(() => searchInput.value?.focus())
+}
+
+function clearDelivery() {
+  delivery.value = null
+  deliveryForm.value = { name: '', phone: '', address: '', fee: '' }
+  deliveryOpen.value = false
 }
 
 // ---------- Finalizar venda (F2) ----------
@@ -828,6 +1010,14 @@ async function confirmCheckout() {
   if (selectedCustomer.value) {
     payload.customer_id = selectedCustomer.value.id
   }
+  if (delivery.value) {
+    payload.delivery = {
+      name: delivery.value.name || null,
+      phone: delivery.value.phone || null,
+      address: delivery.value.address || null,
+      fee: Number(delivery.value.fee || 0).toFixed(2),
+    }
+  }
   if (cartTotalAfter.value <= 0) {
     // venda de valor zero: fecha na primeira forma sem valores
     payload.method_id = methods.value[0].id
@@ -855,18 +1045,20 @@ async function confirmCheckout() {
   try {
     let data
     if (activeTab.value) {
-      await flushTabSync() // garante itens atualizados antes do fechamento
-      data = await api.post(`/tabs/${activeTab.value.id}/close`, payload)
+      // garante itens atualizados antes do fechamento
+      if (!(await flushTabSync())) return
+      const tabId = activeTab.value.id
       const label = tabLabel(activeTab.value.number)
-      activeTab.value = null
-      sessionStorage.removeItem(TAB_STORAGE_KEY)
+      data = await api.post(`/tabs/${tabId}/close`, payload)
+      tabDrafts.delete(tabId)
+      showCounter()
       ElMessage.success(`Comanda ${label} finalizada com sucesso.`)
     } else {
       data = await api.post('/pdv/complete', payload)
+      cart.value = new Map()
+      applyDraft(null) // próximo cliente começa do zero
     }
     orderId = data.order.order_id
-    cart.value.clear()
-    discount.value = null
     checkoutOpen.value = false
     receiptOrder.value = { id: orderId, kind: 'pdv' }
     refreshTabs()
@@ -894,6 +1086,23 @@ function onGlobalKeydown(event) {
   ) {
     return
   }
+  if (deliveryOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      deliveryOpen.value = false
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      applyDelivery()
+    }
+    return
+  }
+  if (discountOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      discountOpen.value = false
+    }
+    return
+  }
   if (event.key === 'F2') {
     event.preventDefault()
     if (checkoutOpen.value) {
@@ -908,29 +1117,40 @@ function onGlobalKeydown(event) {
     event.preventDefault()
     if (tabOpenModal.value) return
     openTabModal()
-  } else if (event.key === 'F9') {
+  } else if (event.key === 'F9' && !checkoutOpen.value) {
     event.preventDefault()
-    ElMessage.info('Entrega disponível em breve.')
+    openDelivery()
   } else if (event.key === 'Escape') {
-    if (checkoutOpen.value) checkoutOpen.value = false
+    if (checkoutOpen.value) {
+      checkoutOpen.value = false
+    } else if (activeTab.value && !event.defaultPrevented) {
+      leaveTab()
+    }
   }
 }
+
+let tabsTimer = null
+let unmounted = false
 
 onMounted(async () => {
   document.addEventListener('keydown', onGlobalKeydown)
   await load()
-  refreshTabs() // badge "Comandas abertas" já com contagem inicial
+  refreshTabs()
   await restoreActiveTab()
+  // comandas abertas em outros terminais aparecem nas abas
+  if (!unmounted) tabsTimer = setInterval(() => !document.hidden && refreshTabs(), 30000)
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  clearInterval(tabsTimer)
   document.removeEventListener('keydown', onGlobalKeydown)
   closeAudio()
 })
 </script>
 
 <template>
-  <div class="pdv-screen">
+  <div class="pdv-screen" :class="{ 'is-tab': activeTab }">
     <header class="pdv-topbar">
       <router-link class="pdv-brand" to="/pdv" aria-label="Ponto de venda">
         <img class="pdv-brand-mark" :src="logoUrl" alt="BeeFlux" />
@@ -948,6 +1168,80 @@ onBeforeUnmount(() => {
       <i class="fas fa-exclamation-triangle"></i>
       <span>Caixa fechado — abra o caixa para iniciar as vendas.</span>
       <router-link to="/caixa" class="btn btn-sm btn-warning">Abrir caixa</router-link>
+    </div>
+
+    <nav class="pdv-contexts" aria-label="Vendas em andamento">
+      <div class="pdv-contexts-list">
+        <button
+          type="button"
+          class="pdv-context is-counter"
+          :class="{ 'is-active': !activeTab }"
+          :aria-pressed="!activeTab"
+          @click="leaveTab"
+        >
+          <span class="pdv-context-name"><i class="fas fa-shopping-cart"></i> Venda balcão</span>
+          <span class="pdv-context-sub">{{ counterSummary }}</span>
+        </button>
+        <button
+          v-for="tab in sortedTabs"
+          :key="tab.id"
+          type="button"
+          class="pdv-context"
+          :class="{ 'is-active': activeTab?.id === tab.id }"
+          :aria-pressed="activeTab?.id === tab.id"
+          :title="`Comanda ${tabLabel(tab.number)} · ${tab.identification}`"
+          @click="selectTab(tab)"
+        >
+          <span class="pdv-context-name">{{ tab.identification }}</span>
+          <span class="pdv-context-sub">
+            {{ formatBRL(activeTab?.id === tab.id ? cartTotal : tab.total || 0) }}
+          </span>
+        </button>
+      </div>
+      <button type="button" class="pdv-open-tab" :disabled="tabBusy" @click="openTabModal">
+        <i class="fas fa-plus"></i> Nova comanda <kbd>F4</kbd>
+      </button>
+      <button v-if="tabsList.length" type="button" class="pdv-tabs-btn" @click="openTabList">
+        Ver todas <span class="pdv-tabs-count">{{ tabsList.length }}</span>
+      </button>
+    </nav>
+
+    <div v-if="activeTab" class="pdv-tabbar">
+      <span class="pdv-tabbar-icon"><i class="fas fa-clipboard-list"></i></span>
+      <span class="pdv-tabbar-info">
+        <small>Atendendo comanda {{ tabLabel(activeTab.number) }}</small>
+        <strong>{{ activeTab.identification }}</strong>
+      </span>
+      <span v-if="tabSyncing" class="pdv-tabbar-sync">
+        <i class="fas fa-circle-notch fa-spin"></i> Salvando…
+      </span>
+      <button
+        v-else-if="tabSyncError"
+        type="button"
+        class="pdv-tabbar-sync is-error"
+        @click="flushTabSync"
+      >
+        <i class="fas fa-exclamation-triangle"></i> Não salva · Tentar de novo
+      </button>
+      <span v-else class="pdv-tabbar-sync is-saved"><i class="fas fa-check"></i> Salva</span>
+      <span class="pdv-tabbar-actions">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          title="Imprime e volta ao balcão"
+          @click="reprintActiveTab"
+        >
+          <i class="fas fa-print"></i> Imprimir conta
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          title="A comanda continua aberta e salva"
+          @click="leaveTab"
+        >
+          <i class="fas fa-arrow-left"></i> Voltar ao balcão <kbd>Esc</kbd>
+        </button>
+      </span>
     </div>
 
     <main class="pdv-main">
@@ -989,44 +1283,16 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Banner da comanda em atendimento -->
-        <div v-if="activeTab" class="pdv-tabbar">
-          <span class="pdv-tabbar-icon"><i class="fas fa-clipboard-list"></i></span>
-          <span class="pdv-tabbar-info">
-            <strong>Comanda {{ tabLabel(activeTab.number) }}</strong>
-            <span class="pdv-tabbar-identification">{{ activeTab.identification }}</span>
-          </span>
-          <span v-if="tabSyncing" class="pdv-tabbar-sync">
-            <i class="fas fa-circle-notch fa-spin"></i> Salvando…
-          </span>
-          <span class="pdv-tabbar-actions">
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              title="Reimprimir comanda"
-              @click="reprintActiveTab"
-            >
-              <i class="fas fa-print"></i> Imprimir
-            </button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              title="Minimizar comanda (sai sem fechar)"
-              @click="leaveTab"
-            >
-              <i class="fas fa-window-minimize"></i> Minimizar
-            </button>
-          </span>
-        </div>
 
         <div class="pdv-items-head">
-          <span>Itens do carrinho</span>
+          <span>{{ activeTab ? 'Itens da comanda' : 'Itens do carrinho' }}</span>
           <span class="pdv-items-count" id="cart-count">{{ countLabel }}</span>
         </div>
 
         <div class="pdv-list" id="cart-items">
           <div v-if="!cartItems.length" class="pdv-empty">
             <div class="pdv-empty-icon"><i class="fas fa-shopping-cart"></i></div>
-            <h2>Carrinho vazio</h2>
+            <h2>{{ activeTab ? 'Comanda sem itens' : 'Carrinho vazio' }}</h2>
             <p>Digite o código de barras ou o nome do produto para começar.</p>
           </div>
 
@@ -1104,20 +1370,20 @@ onBeforeUnmount(() => {
           <div class="pdv-footer-left">
             <button
               type="button"
-              class="btn btn-ghost btn-sm pdv-tabs-btn"
-              :class="{ 'is-highlighted': tabsList.length > 0 }"
-              @click="openTabList"
-            >
-              <i class="fas fa-clipboard-list"></i> Comandas abertas
-              <span v-if="tabsList.length" class="pdv-tabs-count">{{ tabsList.length }}</span>
-            </button>
-            <button
-              type="button"
               class="btn btn-ghost btn-sm pdv-discount-btn"
               :disabled="cartCount === 0"
               @click="openDiscount"
             >
               <i class="fas fa-tags"></i> Desconto <kbd>F3</kbd>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm pdv-delivery-btn"
+              :class="{ 'is-active': delivery }"
+              :disabled="cartCount === 0"
+              @click="openDelivery"
+            >
+              <i class="fas fa-motorcycle"></i> Entrega <kbd>F9</kbd>
             </button>
             <div class="pdv-footer-totals">
               <span class="pdv-footer-count" id="footer-count">{{ countLabel }}</span>
@@ -1125,19 +1391,13 @@ onBeforeUnmount(() => {
               <span v-if="discount" class="pdv-footer-discount">
                 Desconto &minus;{{ formatBRL(discount) }}
               </span>
+              <span v-if="deliveryFee" class="pdv-footer-delivery">
+                Entrega +{{ formatBRL(deliveryFee) }}
+              </span>
               <span class="pdv-footer-total" id="cart-total">{{ formatBRL(cartTotalAfter) }}</span>
             </div>
           </div>
           <div class="pdv-footer-right">
-            <button
-              v-if="!activeTab"
-              type="button"
-              class="btn btn-outline pdv-open-tab"
-              :disabled="cartCount === 0 || tabBusy"
-              @click="openTabModal"
-            >
-              <i class="fas fa-clipboard-list"></i> Abrir comanda <kbd>F4</kbd>
-            </button>
             <button
               type="button"
               id="pdv-finish"
@@ -1146,7 +1406,7 @@ onBeforeUnmount(() => {
               @click="finishSale"
             >
               <i class="fas fa-check-circle"></i>
-              {{ finishing ? (activeTab ? 'Finalizando…' : 'Concluindo…') : (activeTab ? 'Finalizar comanda' : 'Concluir venda') }}
+              {{ finishing ? (activeTab ? 'Finalizando…' : 'Concluindo…') : (activeTab ? 'Receber ' + formatBRL(cartTotalAfter) : 'Concluir venda') }}
               <kbd>F2</kbd>
             </button>
           </div>
@@ -1173,18 +1433,31 @@ onBeforeUnmount(() => {
               <span>Cliente</span>
               <strong>{{ selectedCustomer.name }}</strong>
             </div>
+            <div v-if="delivery" class="pdv-summary-row is-delivery">
+              <span>Entrega</span>
+              <strong>{{ delivery.name || delivery.phone || 'Com entrega' }}</strong>
+            </div>
+            <div v-if="delivery?.address" class="pdv-summary-row is-delivery-address">
+              <span>Endereço</span>
+              <strong>{{ delivery.address }}</strong>
+            </div>
+            <div v-if="deliveryFee" class="pdv-summary-row">
+              <span>Taxa de entrega</span>
+              <strong>{{ formatBRL(deliveryFee) }}</strong>
+            </div>
           </div>
           <div class="pdv-summary-total">
             <span>Total</span>
             <strong>{{ formatBRL(cartTotalAfter) }}</strong>
           </div>
         </div>
-        <div class="pdv-panel-block">
+        <div class="pdv-panel-block pdv-panel-shortcuts">
           <h3>Atalhos</h3>
           <ul class="pdv-shortcuts">
-            <li><kbd>F2</kbd> <span>{{ activeTab ? 'Finalizar comanda' : 'Concluir venda' }}</span></li>
+            <li><kbd>F2</kbd> <span>{{ activeTab ? 'Receber a comanda' : 'Concluir venda' }}</span></li>
             <li><kbd>F3</kbd> <span>Desconto</span></li>
-            <li><kbd>F4</kbd> <span>Abrir comanda</span></li>
+            <li><kbd>F4</kbd> <span>Nova comanda</span></li>
+            <li v-if="activeTab"><kbd>Esc</kbd> <span>Voltar ao balcão</span></li>
             <li><kbd>F9</kbd> <span>Entrega</span></li>
             <li><kbd>N*</kbd> <span>Multiplicar (ex: 3*7890001)</span></li>
             <li><kbd>+ / −</kbd> <span>Alterar quantidade</span></li>
@@ -1255,17 +1528,71 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Entrega -->
+    <div class="modal" :class="{ 'is-open': deliveryOpen }">
+      <div class="modal-content modal-content-sm pdv-delivery-modal">
+        <div class="modal-header">
+          <h2>Entrega</h2>
+          <button type="button" class="modal-close" aria-label="Fechar" @click="deliveryOpen = false">&times;</button>
+        </div>
+        <div class="pdv-modal-body">
+          <p class="pdv-delivery-hint">
+            Campos opcionais. A taxa entra no total da venda e <strong>não</strong> na NFC-e.
+          </p>
+          <div class="form-field">
+            <label for="delivery_name">Nome</label>
+            <input id="delivery_name" v-model="deliveryForm.name" type="text" placeholder="Quem vai receber" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_phone">Telefone</label>
+            <input id="delivery_phone" v-model="deliveryForm.phone" type="text" placeholder="(00) 00000-0000" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_address">Endereço</label>
+            <input id="delivery_address" v-model="deliveryForm.address" type="text" placeholder="Rua, número, bairro..." autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="delivery_fee">Taxa de entrega (R$)</label>
+            <input
+              id="delivery_fee"
+              :value="deliveryForm.fee"
+              type="text"
+              inputmode="numeric"
+              placeholder="0,00"
+              autocomplete="off"
+              @input="onDeliveryFeeInput"
+            />
+          </div>
+          <div v-if="deliveryFormFee" class="pdv-delivery-preview">
+            Total com entrega: <strong>{{ formatBRL(deliveryFormTotal) }}</strong>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button v-if="delivery" type="button" class="btn btn-ghost" @click="clearDelivery">
+            <i class="fas fa-times"></i> Remover
+          </button>
+          <button type="button" class="btn btn-ghost modal-cancel" @click="deliveryOpen = false">Cancelar</button>
+          <button type="button" class="btn btn-primary" @click="applyDelivery">
+            <i class="fas fa-check"></i> Aplicar
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- Finalizar venda -->
     <div class="modal" :class="{ 'is-open': checkoutOpen }">
       <div class="modal-content pdv-checkout-modal">
         <div class="modal-header">
-          <h2>{{ activeTab ? 'Finalizar comanda' : 'Finalizar venda' }}</h2>
+          <h2>{{ activeTab ? 'Finalizar comanda · ' + activeTab.identification : 'Finalizar venda' }}</h2>
           <button type="button" class="modal-close" aria-label="Fechar" @click="checkoutOpen = false">&times;</button>
         </div>
         <div class="pdv-modal-body">
           <div class="pdv-checkout-total">
             <span>Total</span>
             <strong>{{ formatBRL(cartTotalAfter) }}</strong>
+            <small v-if="deliveryFee" class="pdv-checkout-delivery">
+              Inclui {{ formatBRL(deliveryFee) }} de entrega
+            </small>
           </div>
 
           <div class="pdv-paylist" v-if="methods.length">
@@ -1350,7 +1677,7 @@ onBeforeUnmount(() => {
     <TabOpenModal
       v-if="tabOpenModal"
       :total="cartTotalAfter"
-      :item-count="cartCount"
+      :item-count="activeTab ? 0 : cartCount"
       :loading="tabBusy"
       @confirm="confirmOpenTab"
       @cancel="tabOpenModal = false"
@@ -1370,7 +1697,7 @@ onBeforeUnmount(() => {
     <TabPrintModal
       v-if="tabPrint"
       :tab="tabPrint"
-      @close="tabPrint = null"
+      @close="closeTabPrint"
       @printed="onTabPrinted"
     />
 
@@ -1746,51 +2073,81 @@ onBeforeUnmount(() => {
 }
 
 /* ---- Comandas ---- */
+/* Em comanda a tela inteira troca de cor (balcão = roxo, comanda = verde-azulado)
+   para o operador não lançar item no lugar errado. */
+.pdv-screen.is-tab {
+  --primary: #0f766e;
+  --primary-hover: #115e59;
+  --primary-soft: #f0fdfa;
+  --primary-soft-hover: #ccfbf1;
+  --brand-gradient: linear-gradient(135deg, #0f766e, #115e59);
+  --brand-gradient-hover: linear-gradient(135deg, #115e59, #134e4a);
+  --brand-shadow-btn: 0 6px 16px rgba(15, 118, 110, 0.3);
+  --brand-shadow-btn-hover: 0 8px 20px rgba(15, 118, 110, 0.38);
+  --brand-input-ring: 0 0 0 3px rgba(15, 118, 110, 0.2);
+  background: #f0fdfa;
+}
+.is-tab .pdv-contexts {
+  background: #ccfbf1;
+  border-bottom: none;
+}
+.is-tab .pdv-main,
+.is-tab .pdv-items,
+.is-tab .pdv-panel {
+  background: transparent;
+}
 .pdv-tabbar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
   flex: none;
-  margin: -4px 0 14px;
-  padding: 8px 12px;
-  border: 1px solid color-mix(in srgb, var(--primary, #4f46e5) 35%, transparent);
-  border-radius: var(--brand-radius-sm, 8px);
-  background: color-mix(in srgb, var(--primary, #4f46e5) 6%, white);
+  padding: 10px 24px;
+  background: var(--primary);
+  color: #fff;
 }
 .pdv-tabbar-icon {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--radius-sm, 6px);
-  background: color-mix(in srgb, var(--primary, #4f46e5) 14%, transparent);
-  color: var(--primary, #4f46e5);
-  font-size: 14px;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--brand-radius-sm, 8px);
+  background: rgba(255, 255, 255, 0.18);
+  font-size: 19px;
   flex-shrink: 0;
 }
 .pdv-tabbar-info {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  flex-direction: column;
   min-width: 0;
 }
-.pdv-tabbar-info strong {
-  font-size: 14px;
-  font-weight: 800;
-  white-space: nowrap;
+.pdv-tabbar-info small {
+  font-size: 12px;
+  font-weight: 600;
 }
-.pdv-tabbar-identification {
-  font-size: 13px;
-  color: var(--text-secondary, #6b7280);
+.pdv-tabbar-info strong {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 800;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pdv-tabbar-sync {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.18);
   font-size: 12px;
   font-weight: 600;
-  color: var(--primary, #4f46e5);
+  color: #fff;
   white-space: nowrap;
+}
+.pdv-tabbar .btn {
+  background: #fff;
+  border-color: #fff;
+  color: var(--primary-hover);
+}
+.pdv-tabbar .btn:hover {
+  background: var(--primary-soft-hover);
 }
 .pdv-tabbar-actions {
   display: flex;
@@ -1803,14 +2160,101 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-shrink: 0;
 }
-.pdv-open-tab {
-  border: 1px solid var(--border, #d1d5db);
-  color: var(--text, #111827);
-  white-space: nowrap;
+.pdv-tabbar-sync.is-error {
+  border: none;
+  background: #fff;
+  color: var(--danger, #dc2626);
+  cursor: pointer;
 }
-.pdv-open-tab:hover:not(:disabled) {
+
+/* Abas: venda balcão + comandas abertas */
+.pdv-contexts {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+  background: var(--surface-hover, #f9fafb);
+  flex-shrink: 0;
+}
+.pdv-contexts-list {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.pdv-context {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  flex: none;
+  min-width: 104px;
+  max-width: 190px;
+  min-height: 46px;
+  padding: 5px 14px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: var(--brand-radius-sm, 8px);
+  background: var(--surface, #fff);
+  color: var(--text, #111827);
+  text-align: left;
+  cursor: pointer;
+}
+.pdv-context:hover {
   border-color: var(--primary, #4f46e5);
-  color: var(--primary, #4f46e5);
+}
+.pdv-context.is-active {
+  border-color: var(--primary-hover, #4f46e5);
+  background: var(--primary-hover, #4f46e5);
+  color: #fff;
+}
+.pdv-context-name i {
+  margin-right: 4px;
+  font-size: 11px;
+}
+.pdv-context-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 700;
+}
+.pdv-context-sub {
+  font-size: 12px;
+  color: var(--text-secondary, #6b7280);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pdv-context.is-active .pdv-context-sub {
+  color: #e0e7ff;
+}
+.pdv-context,
+.pdv-open-tab,
+.pdv-tabs-btn {
+  font-family: inherit;
+}
+.pdv-open-tab,
+.pdv-tabs-btn {
+  flex: none;
+  padding: 0 14px;
+  border: 1px dashed var(--border-strong, #d1d5db);
+  border-radius: var(--brand-radius-sm, 8px);
+  background: transparent;
+  color: var(--text, #111827);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pdv-tabs-btn {
+  margin-left: auto;
+  border-style: solid;
+}
+.pdv-open-tab:hover:not(:disabled),
+.pdv-tabs-btn:hover {
+  border-color: var(--primary, #4f46e5);
+  color: var(--primary-hover, #4f46e5);
 }
 .pdv-open-tab:disabled {
   opacity: 0.5;
@@ -1819,27 +2263,64 @@ onBeforeUnmount(() => {
   display: inline-block;
   min-width: 18px;
   padding: 0 5px;
-  margin-left: 4px;
+  margin-left: 2px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--primary, #4f46e5) 14%, transparent);
-  color: var(--primary, #4f46e5);
+  color: var(--primary-hover, #4f46e5);
   font-size: 11px;
   font-weight: 800;
   text-align: center;
 }
-.pdv-tabs-btn.is-highlighted {
-  background: var(--primary, #4f46e5);
-  border-color: var(--primary, #4f46e5);
-  color: #fff;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary, #4f46e5) 22%, transparent);
+@media (max-width: 900px) {
+  /* telas de toque: o espaço é dos itens, não dos atalhos de teclado */
+  .pdv-panel-shortcuts {
+    display: none;
+  }
 }
-
-.pdv-tabs-btn.is-highlighted:hover {
-  filter: brightness(1.06);
+@media (max-width: 720px) {
+  .pdv-contexts {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+  }
+  .pdv-contexts-list {
+    flex: 1 0 100%;
+    scrollbar-width: none;
+  }
+  .pdv-open-tab,
+  .pdv-tabs-btn {
+    min-height: 38px;
+  }
+  .pdv-open-tab kbd,
+  .pdv-tabbar kbd {
+    display: none;
+  }
+  .pdv-tabbar {
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 12px;
+  }
+  /* o rodapé já mostra itens, descontos e total */
+  .pdv-panel,
+  .pdv-footer-inline kbd,
+  .pdv-footer-subtotal {
+    display: none;
+  }
+  .pdv-footer-inline {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .pdv-footer-left {
+    gap: 8px;
+  }
+  .pdv-footer-right .pdv-finish {
+    flex: 1;
+    justify-content: center;
+  }
 }
-
-.pdv-tabs-btn.is-highlighted .pdv-tabs-count {
-  background: rgba(255, 255, 255, 0.24);
-  color: #fff;
+@media print {
+  .pdv-contexts {
+    display: none !important;
+  }
 }
 </style>
