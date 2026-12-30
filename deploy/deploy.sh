@@ -73,7 +73,7 @@ volta() {
 }
 
 publica() {
-  local commit="$1" servico id
+  local commit="$1" servico id registro
   export BILLFLUX_API_IMAGE="$REGISTRO/billflux-api:$commit"
   export BILLFLUX_WEB_IMAGE="$REGISTRO/billflux-web:$commit"
   "${COMPOSE[@]}" config -q || erro "configuração inválida (confira o .env)."
@@ -99,8 +99,10 @@ publica() {
     return 0
   fi
 
-  echo "A versão nova não respondeu. Últimas linhas da API:" >&2 || true
-  "${COMPOSE[@]}" logs --no-color --tail 30 api >&2 </dev/null || true
+  # O log fica só no servidor: os registros do GitHub Actions são públicos.
+  registro="backups/falha-$(date +%Y%m%d-%H%M%S).log"
+  "${COMPOSE[@]}" logs --no-color --tail 200 api web >"$registro" 2>&1 </dev/null || true
+  echo "A versão nova não respondeu. O motivo está no servidor, em $registro" >&2 || true
   diz "Voltando para a versão anterior"
   volta || erro "a versão anterior TAMBÉM não respondeu. O sistema está fora do ar: veja docs/deploy.md."
   erro "deploy desfeito: a versão anterior está no ar."

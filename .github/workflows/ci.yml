@@ -59,10 +59,10 @@ jobs:
         run: npm run build
 
   # ---------- Publicação na loja (docs/deploy.md) ----------
-  # Só na main, depois dos testes, e só quando DEPLOY_HOST estiver configurado.
+  # Só na main, depois dos testes, e só quando a variável DEPLOY_ATIVO for "sim".
   imagens:
     needs: [backend, frontend]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_HOST != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ATIVO == 'sim'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -97,10 +97,11 @@ jobs:
     steps:
       - name: Publicar na loja
         env:
-          HOST: ${{ vars.DEPLOY_HOST }}
-          USUARIO: ${{ vars.DEPLOY_USER }}
-          PORTA: ${{ vars.DEPLOY_PORT || '22' }}
-          SERVIDOR: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          # segredos, e não variáveis: os registros deste repositório são públicos
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USUARIO: ${{ secrets.DEPLOY_USER }}
+          PORTA: ${{ secrets.DEPLOY_PORT || '22' }}
+          SERVIDOR: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           CHAVE: ${{ secrets.DEPLOY_SSH_KEY }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

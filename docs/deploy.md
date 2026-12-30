@@ -15,7 +15,7 @@ segundos. Uma NFC-e em andamento tem até 2 minutos para terminar.
 
 ## Configuração (uma vez)
 
-O deploy fica **desligado** até existir a variável `DEPLOY_HOST`. Por isso ela é
+O deploy fica **desligado** até existir a variável `DEPLOY_ATIVO`. Por isso ela é
 o último passo.
 
 ### 1. No servidor
@@ -74,17 +74,18 @@ que estão na `main` ou volta para a versão anterior.
 
 - Marque **Required reviewers** e escolha você.
 - Em **Deployment branches**, deixe só a `main`.
-- Em **Environment secrets**, crie `DEPLOY_SSH_KEY` com o conteúdo do arquivo
-  `~/deploy-billflux` (a chave privada). Depois apague o arquivo do computador.
+- Em **Environment secrets**, crie:
 
-**Secrets and variables → Actions → Variables**
-
-| Variável | Valor |
+| Segredo | Valor |
 |---|---|
+| `DEPLOY_SSH_KEY` | conteúdo do arquivo `~/deploy-billflux` (a chave privada). Depois apague o arquivo do computador |
+| `DEPLOY_HOST` | endereço do servidor |
 | `DEPLOY_USER` | usuário do servidor |
 | `DEPLOY_PORT` | porta do SSH (só se não for a 22) |
 | `DEPLOY_KNOWN_HOSTS` | a identidade do servidor (abaixo) |
-| `DEPLOY_HOST` | endereço do servidor. **Crie por último: é o que liga o deploy** |
+
+São segredos, e não variáveis, porque o repositório é público e os registros do
+Actions também.
 
 Para a `DEPLOY_KNOWN_HOSTS`, rode no servidor, trocando `ENDERECO` pelo mesmo
 valor da `DEPLOY_HOST` (se a porta não for a 22, use `[ENDERECO]:PORTA`):
@@ -92,6 +93,11 @@ valor da `DEPLOY_HOST` (se a porta não for a 22, use `[ENDERECO]:PORTA`):
 ```bash
 echo "ENDERECO $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
 ```
+
+**Secrets and variables → Actions → Variables**
+
+Crie `DEPLOY_ATIVO` com o valor `sim`. **Deixe por último: é o que liga o
+deploy.** Para desligar, apague a variável.
 
 ### 4. Primeira publicação
 
@@ -119,9 +125,12 @@ migrações, o que funciona enquanto elas só **acrescentam** tabelas e colunas
 opcionais. Uma migração que apaga ou renomeia algo precisa ser feita em duas
 publicações: primeiro o código para de usar, depois a migração remove.
 
-## Se as duas versões falharem
+## Se um deploy falhar
 
-Veja o motivo:
+O log da versão que falhou fica no servidor, em `backups/falha-*.log`. Ele não
+aparece no GitHub, porque os registros de lá são públicos.
+
+Se a versão anterior também não subir, veja o motivo:
 
 ```bash
 docker compose -f docker-compose-prod.yml logs --tail 50 api
