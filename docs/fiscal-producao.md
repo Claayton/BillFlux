@@ -27,7 +27,7 @@ o backup do passo 1.**
 ## 1. Backup e ensaio da migração
 
 ```bash
-cd /caminho/do/BillFlux
+cd /caminho/do/BeeFlux
 
 # backup do Postgres de produção
 docker compose -f docker-compose-prod.yml exec -T postgres \
@@ -138,7 +138,7 @@ Depois, confira em **Produtos → Pendências fiscais** (ou
 ## 4. Deploy
 
 ```bash
-cd /caminho/do/BillFlux
+cd /caminho/do/BeeFlux
 
 docker compose -f docker-compose-prod.yml up -d --build
 docker compose -f docker-compose-prod.yml logs -f api
@@ -174,7 +174,7 @@ Reenvio automático das notas pendentes (a cada 5 minutos), rodando **dentro do
 container** (o banco e o token estão lá):
 
 ```bash
-*/5 * * * * cd /caminho/do/BillFlux && \
+*/5 * * * * cd /caminho/do/BeeFlux && \
   docker compose -f docker-compose-prod.yml exec -T api \
   python scripts/fiscal_reenviar.py >> /var/log/beeflux-fiscal.log 2>&1
 ```

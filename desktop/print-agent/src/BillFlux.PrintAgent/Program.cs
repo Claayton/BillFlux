@@ -39,7 +39,7 @@ namespace BillFlux.PrintAgent
                     Log.Error("Falha fatal", ex);
                     MessageBox.Show(
                         "O agente de impressão encerrou por um erro:\r\n\r\n" + ex.Message,
-                        "BillFlux — Agente de impressão",
+                        "BeeFlux — Agente de impressão",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error
                     );

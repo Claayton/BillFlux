@@ -51,7 +51,7 @@ namespace BillFlux.PrintAgent
         {
             _thread = new Thread(RunMessageLoop);
             _thread.IsBackground = true;
-            _thread.Name = "BillFlux WebView2";
+            _thread.Name = "BeeFlux WebView2";
             _thread.SetApartmentState(ApartmentState.STA);
             _thread.Start();
         }
@@ -71,7 +71,7 @@ namespace BillFlux.PrintAgent
 
             _host = new Form
             {
-                Text = "BillFlux — Agente de impressão",
+                Text = "BeeFlux — Agente de impressão",
                 ShowInTaskbar = false,
                 FormBorderStyle = FormBorderStyle.None,
                 StartPosition = FormStartPosition.Manual,

@@ -62,7 +62,7 @@ No servidor, acrescente **uma linha** ao `~/.ssh/authorized_keys`, trocando o
 caminho da pasta e colando o conteúdo de `~/deploy-billflux.pub` no fim:
 
 ```
-restrict,command="/caminho/do/BillFlux/deploy/deploy.sh" ssh-ed25519 AAAA... deploy-billflux
+restrict,command="/caminho/do/BeeFlux/deploy/deploy.sh" ssh-ed25519 AAAA... deploy-billflux
 ```
 
 Com `restrict,command=`, essa chave não abre um terminal: ela só publica commits

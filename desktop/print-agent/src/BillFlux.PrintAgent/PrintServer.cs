@@ -161,7 +161,7 @@ namespace BillFlux.PrintAgent
                             new Dictionary<string, object>
                             {
                                 { "ok", true },
-                                { "name", "BillFlux Print Agent" },
+                                { "name", "BeeFlux Print Agent" },
                                 { "version", AgentConfig.Version },
                             }
                         );
@@ -186,7 +186,7 @@ namespace BillFlux.PrintAgent
                 ? new Dictionary<string, object>()
                 : _status();
             data["ok"] = true;
-            data["name"] = "BillFlux Print Agent";
+            data["name"] = "BeeFlux Print Agent";
             data["version"] = AgentConfig.Version;
             data["printers"] = PrinterCatalog.Names();
             return _json.Serialize(data);

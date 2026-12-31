@@ -41,7 +41,7 @@ namespace BillFlux.PrintAgent
             _autoStartItem.Click += OnToggleAutoStart;
 
             _menu = new ContextMenuStrip();
-            _menu.Items.Add(new ToolStripMenuItem("BillFlux — Agente de impressão") { Enabled = false });
+            _menu.Items.Add(new ToolStripMenuItem("BeeFlux — Agente de impressão") { Enabled = false });
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_printerMenu);
             _menu.Items.Add(_paperMenu);
@@ -55,7 +55,7 @@ namespace BillFlux.PrintAgent
             _tray = new NotifyIcon
             {
                 Icon = AgentIcon.Create(),
-                Text = "BillFlux — Agente de impressão",
+                Text = "BeeFlux — Agente de impressão",
                 ContextMenuStrip = _menu,
                 Visible = true,
             };
@@ -82,7 +82,7 @@ namespace BillFlux.PrintAgent
                 _server.Start();
                 ShowBalloon(
                     "Agente de impressão ativo",
-                    "O BillFlux vai imprimir direto, sem diálogo e sem cabeçalho/rodapé."
+                    "O BeeFlux vai imprimir direto, sem diálogo e sem cabeçalho/rodapé."
                 );
             }
             catch (Exception ex)
@@ -199,7 +199,7 @@ namespace BillFlux.PrintAgent
             var printer = string.IsNullOrWhiteSpace(_config.Printer)
                 ? "padrão do Windows"
                 : _config.Printer;
-            var text = "BillFlux — " + printer + " (" + _config.WidthMm + " mm)";
+            var text = "BeeFlux — " + printer + " (" + _config.WidthMm + " mm)";
             // NotifyIcon.Text aceita no máximo 63 caracteres.
             return text.Length <= 63 ? text : text.Substring(0, 60) + "...";
         }
@@ -213,7 +213,7 @@ namespace BillFlux.PrintAgent
             _config.Save();
             RefreshChecks();
             ShowBalloon(
-                "Impressora do BillFlux",
+                "Impressora do BeeFlux",
                 string.IsNullOrWhiteSpace(_config.Printer)
                     ? "Usando a impressora padrão do Windows."
                     : "Agora imprimindo em: " + _config.Printer
@@ -261,7 +261,7 @@ namespace BillFlux.PrintAgent
 
             var html =
                 "<div style=\"font-family:Arial,Helvetica,sans-serif;padding:6px\">"
-                + "<div style=\"text-align:center;font-size:15px;font-weight:bold\">BillFlux</div>"
+                + "<div style=\"text-align:center;font-size:15px;font-weight:bold\">BeeFlux</div>"
                 + "<div style=\"text-align:center;font-size:11px;margin-bottom:6px\">Teste de impressão</div>"
                 + "<div style=\"border-top:1px dashed #000;margin:6px 0\"></div>"
                 + "<div style=\"font-size:11px;line-height:1.5\">"
@@ -286,7 +286,7 @@ namespace BillFlux.PrintAgent
                 Printer = _config.Printer,
             };
 
-            ShowBalloon("BillFlux", "Enviando a impressão de teste…");
+            ShowBalloon("BeeFlux", "Enviando a impressão de teste…");
             var result = await _printer.PrintAsync(job);
             if (result.Ok)
             {
@@ -317,7 +317,7 @@ namespace BillFlux.PrintAgent
                 ? "padrão do Windows"
                 : _config.Printer;
             ShowBalloon(
-                "BillFlux — Agente de impressão",
+                "BeeFlux — Agente de impressão",
                 "Impressora: " + printer + "\nPapel: " + _config.WidthMm + " mm"
             );
         }
