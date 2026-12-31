@@ -26,7 +26,7 @@ namespace BillFlux.PrintAgent
             var builder = new StringBuilder();
             builder.Append("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">");
             builder.Append("<meta name=\"color-scheme\" content=\"light\">");
-            builder.Append("<title>BillFlux</title>");
+            builder.Append("<title>BeeFlux</title>");
 
             if (job.Links != null)
             {

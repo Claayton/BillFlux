@@ -27,7 +27,7 @@ Confirme o email chegando com os 2 anexos (`beeflux-AAAA-MM-DD.sql.gz` + `.env.p
 ## Cron diário (na VPS, após o dump atual)
 
 ```cron
-30 3 * * * cd /caminho/do/BillFlux && set -a && . ./.env && set +a && python3 scripts/backup_email.py >> /var/log/beeflux-backup.log 2>&1
+30 3 * * * cd /caminho/do/BeeFlux && set -a && . ./.env && set +a && python3 scripts/backup_email.py >> /var/log/beeflux-backup.log 2>&1
 ```
 
 ## Teste de restore (fazer uma vez, ~30 min)

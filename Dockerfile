@@ -1,4 +1,4 @@
-# ---------- API BillFlux (JSON only) ----------
+# ---------- API BeeFlux (JSON only) ----------
 FROM python:3.10-slim
 
 WORKDIR /app

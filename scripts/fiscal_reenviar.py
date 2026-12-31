@@ -8,7 +8,7 @@ Uso na VPS (com o .env de produção carregado)::
 
 Agendamento sugerido (a cada 5 minutos)::
 
-    */5 * * * * cd /caminho/do/BillFlux && set -a && . ./.env && set +a \
+    */5 * * * * cd /caminho/do/BeeFlux && set -a && . ./.env && set +a \
       && venv/bin/python scripts/fiscal_reenviar.py >> /var/log/beeflux-fiscal.log 2>&1
 
 Opções:

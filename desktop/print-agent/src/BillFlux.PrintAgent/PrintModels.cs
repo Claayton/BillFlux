@@ -2,7 +2,7 @@ using System;
 
 namespace BillFlux.PrintAgent
 {
-    /// <summary>Um trabalho de impressão recebido do BillFlux.</summary>
+    /// <summary>Um trabalho de impressão recebido do BeeFlux.</summary>
     public sealed class PrintJob
     {
         /// <summary>HTML completo do documento (opcional; o servidor também monta).</summary>

@@ -1,8 +1,8 @@
 /**
- * Ponte com o "BillFlux — Agente de impressão" instalado no caixa.
+ * Ponte com o "BeeFlux — Agente de impressão" instalado no caixa.
  *
  * O agente é um app pequeno (Windows) que fica na bandeja e escuta só em
- * 127.0.0.1. Quando ele está rodando, o BillFlux manda o HTML do cupom/DANFE
+ * 127.0.0.1. Quando ele está rodando, o BeeFlux manda o HTML do cupom/DANFE
  * e a impressão sai direto na impressora escolhida, sem diálogo e sem o
  * cabeçalho/rodapé do navegador. Se ele não estiver rodando, tudo cai no
  * `window.print()` de sempre — ninguém fica sem imprimir.

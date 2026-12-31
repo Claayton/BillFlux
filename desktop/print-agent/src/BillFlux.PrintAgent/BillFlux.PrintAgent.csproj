@@ -9,9 +9,9 @@
     <RootNamespace>BillFlux.PrintAgent</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>1.0.0</Version>
-    <Company>BillFlux</Company>
-    <Product>BillFlux Print Agent</Product>
-    <Description>Agente local de impressão do BillFlux</Description>
+    <Company>BeeFlux</Company>
+    <Product>BeeFlux Print Agent</Product>
+    <Description>Agente local de impressão do BeeFlux</Description>
     <Deterministic>true</Deterministic>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>

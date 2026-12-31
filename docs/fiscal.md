@@ -234,7 +234,7 @@ Convênio ICMS 142/18.
 
 ```bash
 # cron a cada 5 minutos (com o .env carregado)
-*/5 * * * * cd /caminho/do/BillFlux && set -a && . ./.env && set +a \
+*/5 * * * * cd /caminho/do/BeeFlux && set -a && . ./.env && set +a \
   && venv/bin/python scripts/fiscal_reenviar.py >> /var/log/beeflux-fiscal.log 2>&1
 ```
 
@@ -242,7 +242,7 @@ Em produção com Docker, rode dentro do container (o banco e o token estão no
 ambiente dele):
 
 ```bash
-*/5 * * * * cd /caminho/do/BillFlux && \
+*/5 * * * * cd /caminho/do/BeeFlux && \
   docker compose -f docker-compose-prod.yml exec -T api \
   python scripts/fiscal_reenviar.py >> /var/log/beeflux-fiscal.log 2>&1
 ```

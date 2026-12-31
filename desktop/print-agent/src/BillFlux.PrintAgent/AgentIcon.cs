@@ -7,7 +7,7 @@ namespace BillFlux.PrintAgent
 {
     /// <summary>
     /// Ícone da bandeja desenhado em memória (evita arquivo .ico no build):
-    /// círculo azul com a letra B, no estilo do BillFlux.
+    /// círculo azul com a letra B, no estilo do BeeFlux.
     /// </summary>
     internal static class AgentIcon
     {
